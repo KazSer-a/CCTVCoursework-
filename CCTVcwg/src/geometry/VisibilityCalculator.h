@@ -65,6 +65,7 @@ public:
 private:
     // Ссылается на одну часть здания или одно ограждение.
     struct Obstacle
+
     {
         const BuildingFootprint* footprint;
         const Fence* fence;
@@ -81,4 +82,8 @@ private:
     std::unordered_map<std::uint64_t, std::vector<std::size_t>> cells_;
     std::vector<std::size_t> largeObstacles_;
 };
+
+// Проверяет видимость точки по готовому индексу препятствий.
+bool visible(const CameraPlacement& camera, const ObservationPoint& target,
+             const ObstacleIndex& obstacles);
 }

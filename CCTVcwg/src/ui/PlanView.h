@@ -32,9 +32,6 @@ public:
     void drawCamera(const CameraPlacement& camera, bool selected,
                     const Project& project, double z);
 
-    // Отображает предложенную камеру и её азимут.
-    void drawSuggestedCamera(const CameraPlacement& camera);
-
     // Обновляет предварительную область обзора.
     void previewCamera(const CameraPlacement& camera, const Project& project, double z);
 
@@ -68,6 +65,7 @@ public:
 
     // Скрывает элементы предварительного построения.
     void hidePreview();
+
 
     // Очищает сцену.
     void clearPlan();
@@ -115,4 +113,3 @@ private:
     QGraphicsRectItem* buildingPreview_ = nullptr;
     QGraphicsPathItem* cameraPreview_ = nullptr;
 };
-

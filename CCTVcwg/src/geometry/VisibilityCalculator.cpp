@@ -65,6 +65,7 @@ bool strictlyInside(PlanPoint point, const BuildingFootprint& part)
 
     eachRing(part, [&](const RingPoints& ring) {
         for (std::size_t i = 0; i < ring.size(); ++i)
+
         {
             const PlanPoint a = ring[i];
             const PlanPoint b = ring[(i + 1) % ring.size()];
@@ -132,6 +133,7 @@ std::vector<double> buildingHits(const BuildingFootprint& part, PlanPoint origin
     std::vector<double> hits;
     eachRing(part, [&](const RingPoints& ring) {
         for (std::size_t i = 0; i < ring.size(); ++i)
+
         {
             const PlanPoint a = difference(ring[i], origin);
             const PlanPoint b = difference(ring[(i + 1) % ring.size()], origin);
@@ -199,6 +201,7 @@ std::uint64_t cellKey(int x, int y)
 }
 
 namespace VisibilityCalculator
+
 {
 // Возвращает направление от первой точки ко второй в градусах.
 std::optional<double> bearing(const PlanPoint& from, const PlanPoint& to)
@@ -266,6 +269,7 @@ std::optional<PlanPoint> mountPoint(
     for (const auto& building : buildings)
     {
         for (const auto& part : building.footprints)
+
         {
             eachRing(part, [&](const RingPoints& ring) {
                 for (std::size_t i = 0; i < ring.size(); ++i)
@@ -333,7 +337,8 @@ std::vector<Span> visibleRay(
     }
 
     if (start > end)
-        return {};
+
+    return {};
 
     const PlanPoint direction{
         std::sin(angle / radiansToDegrees),
@@ -391,20 +396,8 @@ std::vector<Span> visibleRay(
 bool visible(const CameraPlacement& camera, const ObservationPoint& target,
              const std::vector<Building>& buildings, const std::vector<Fence>& fences)
 {
-    if (!inSector(camera, target.position))
-        return false;
-
-    const double angle = *bearing(camera.pose.position, target.position);
-    const auto delta = difference(target.position, camera.pose.position);
-    const double distance = std::hypot(delta.xMeters, delta.yMeters);
-
-    for (const auto& span : visibleRay(camera, angle, target.heightMeters, buildings, fences))
-    {
-        if (distance >= span.nearMeters && distance <= span.farMeters)
-            return true;
-    }
-
-    return false;
+    const ObstacleIndex obstacles(buildings, fences);
+    return visible(camera, target, obstacles);
 }
 
 // Вычисляет направление, общее для всех моделей в точке крепления.
@@ -412,6 +405,7 @@ std::optional<TargetDirection> directionTo(const CameraPose& pose, const Observa
 {
     const auto azimuth = bearing(pose.position, target.position);
     const auto delta = difference(target.position, pose.position);
+
     const double horizontal = std::hypot(delta.xMeters, delta.yMeters);
     const double height = pose.heightMeters - target.heightMeters;
     const double distance = std::hypot(horizontal, height);
@@ -479,6 +473,7 @@ void ObstacleIndex::insert(Obstacle obstacle, PlanPoint low, PlanPoint high)
     }
 
     for (int x = first->x; x <= last->x; ++x)
+
         for (int y = first->y; y <= last->y; ++y)
             cells_[cellKey(x, y)].push_back(index);
 }
@@ -547,6 +542,7 @@ bool ObstacleIndex::unobstructed(const CameraPose& pose, const ObservationPoint&
         !std::isfinite(pose.heightMeters) || !std::isfinite(target.heightMeters))
         return false;
 
+
     const PlanPoint direction{delta.xMeters / length, delta.yMeters / length};
     for (auto index : along(target.position, pose.position))
     {
@@ -574,4 +570,15 @@ bool ObstacleIndex::unobstructed(const CameraPose& pose, const ObservationPoint&
     }
     return true;
 }
+
+// Проверяет углы, пространственную дальность и препятствия по индексу плана.
+bool visible(const CameraPlacement& camera, const ObservationPoint& target,
+             const ObstacleIndex& obstacles)
+{
+    const auto direction = directionTo(camera.pose, target);
+    return direction && inSector(camera, target.position) &&
+           inVerticalField(camera.model, camera.pose.tiltDegrees, *direction) &&
+           obstacles.unobstructed(camera.pose, target);
+}
+
 }

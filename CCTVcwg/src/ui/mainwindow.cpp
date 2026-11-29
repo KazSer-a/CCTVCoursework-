@@ -30,8 +30,23 @@
 #include <exception>
 #include <memory>
 #include <set>
+#include <tuple>
 #include <utility>
 #include <variant>
+
+namespace
+{
+// Идентифицирует камеру по месту, ориентации и характеристикам модели.
+auto installationKey(const CameraPlacement& camera)
+{
+    const auto& pose = camera.pose;
+    const auto& model = camera.model;
+    return std::tie(pose.position.xMeters, pose.position.yMeters, pose.heightMeters,
+                    pose.azimuthDegrees, pose.tiltDegrees, model.id, model.name,
+                    model.priceKopecks, model.rangeMeters, model.horizontalFovDegrees,
+                    model.verticalFovDegrees);
+}
+}
 
 // Размещает план и подключает команды редактора.
 MainWindow::MainWindow(QWidget* parent)
@@ -50,6 +65,7 @@ MainWindow::MainWindow(QWidget* parent)
             this, &MainWindow::handlePlanClick);
     connect(planView_, &PlanView::cursorMoved,
             this, &MainWindow::updateDrawingPreview);
+
 
     // Завершает установку камеры при отпускании кнопки мыши.
     connect(planView_, &PlanView::dragFinished, this, [this](PlanPoint point) {
@@ -118,10 +134,11 @@ void MainWindow::setupDrawingTools()
     addTool(tr("Дорога"), DrawingTool::Road);
     addTool(tr("Камера"), DrawingTool::Camera);
 
+
     toolbar->addSeparator();
     cameraList_ = new QComboBox(toolbar);
-    cameraList_->setToolTip(tr("Камера для расчёта покрытия"));
-    cameraList_->addItem(tr("Без выделения"));
+    cameraList_->setToolTip(tr("Выберите камеру, чтобы увидеть сектор обзора"));
+    cameraList_->addItem(tr("Все камеры"));
     toolbar->addWidget(cameraList_);
 
     connect(cameraList_, &QComboBox::currentIndexChanged,
@@ -151,8 +168,6 @@ void MainWindow::toggleOptimization()
         return;
     }
 
-    optimizationResult_.reset();
-    redrawPlan();
     optimizationCancelled_.store(false, std::memory_order_relaxed);
 
     auto result = std::make_shared<OptimizationResult>();
@@ -199,20 +214,39 @@ void MainWindow::showOptimizationResult(OptimizationResult result)
     case OptimizationStatus::Optimal:
     case OptimizationStatus::Feasible:
     {
+        auto staged = project_;
+        std::size_t installed = 0;
+        for (auto& proposal : result.placements)
+        {
+            const auto& cameras = staged.cameras();
+            const auto same = [&](const CameraPlacement& camera) {
+                return installationKey(camera) == installationKey(proposal);
+            };
+            if (std::any_of(cameras.begin(), cameras.end(), same))
+                continue;
+            if (!staged.addCamera(std::move(proposal)))
+            {
+                statusBar()->showMessage(tr("Не удалось установить подобранный комплект."));
+                return;
+            }
+            ++installed;
+        }
+
+        project_ = std::move(staged);
+        syncCameraList(0);
+        redrawPlan();
+
         const auto price = result.totalPriceKopecks;
         const QString amount = tr("%1,%2 ₽")
                                    .arg(static_cast<qulonglong>(price / 100))
                                    .arg(static_cast<qulonglong>(price % 100), 2, 10, QLatin1Char('0'));
-        const QString message = tr("Камер: %1. Стоимость: %2. %3")
+        const QString message = tr("В комплекте: %1. Установлено: %2. Стоимость: %3. %4")
                                     .arg(static_cast<qulonglong>(result.placements.size()))
+                                    .arg(static_cast<qulonglong>(installed))
                                     .arg(amount)
                                     .arg(result.status == OptimizationStatus::Optimal
                                              ? tr("Минимум среди проверенных вариантов доказан.")
                                              : tr("Полное покрытие найдено. Минимум цены не доказан."));
-        optimizationResult_ = std::move(result);
-        const QSignalBlocker blocker(cameraList_);
-        cameraList_->setCurrentIndex(0);
-        redrawPlan();
         statusBar()->showMessage(message);
         break;
     }
@@ -234,6 +268,7 @@ void MainWindow::showOptimizationResult(OptimizationResult result)
             ids.append(QString::number(static_cast<qulonglong>(id)));
         }
         statusBar()->showMessage(tr("Нет полного покрытия. Недоступных целей: %1. Номера: %2.")
+
                                      .arg(static_cast<qulonglong>(targets.size())).arg(ids.join(tr(", "))));
         break;
     }
@@ -256,7 +291,6 @@ void MainWindow::showOptimizationResult(OptimizationResult result)
 // Отбрасывает предложения и останавливает расчёт по устаревшей копии плана.
 void MainWindow::invalidateOptimization()
 {
-    optimizationResult_.reset();
     if (optimizationThread_)
         optimizationCancelled_.store(true, std::memory_order_relaxed);
 }
@@ -302,6 +336,7 @@ void MainWindow::setupHeights()
     fenceZ_ = field(tr("Высота"), 0.01, 1000.0, 2.0, meters);
     sliceZ_ = field(tr("Высота среза"), 0.0, 1000.0, 1.5, meters);
     editWidth_ = field(tr("Ширина"), 0.001, 200000.0, 1.0, meters, 3);
+
     editLength_ = field(tr("Длина"), 0.001, 200000.0, 1.0, meters, 3);
     editHeight_ = field(tr("Высота"), 0.0, 1000.0, 0.0, meters, 3);
 
@@ -369,6 +404,7 @@ void MainWindow::selectDrawingTool(DrawingTool tool)
         break;
 
     case DrawingTool::Building:
+
         statusBar()->showMessage(tr("Укажите первый угол здания."));
         break;
 
@@ -436,6 +472,7 @@ void MainWindow::updateDrawingPreview(PlanPoint position)
     {
         const Road road{0, {*roadStart_, position}, roadWidth_->value()};
         planView_->previewRoad(road, project_.canPlaceRoad(road));
+
         return;
     }
 
@@ -503,6 +540,7 @@ void MainWindow::undoLastAction()
 // Возвращает камеру по строке списка покрытия.
 const CameraPlacement* MainWindow::selectedCamera() const
 {
+
     const int index = cameraList_->currentIndex() - 1;
 
     if (index < 0 || static_cast<std::size_t>(index) >= project_.cameras().size())
@@ -526,12 +564,6 @@ void MainWindow::redrawPlan()
         planView_->drawFence(fence);
 
     const auto* selected = selectedCamera();
-    const bool showSuggestions = !selected && optimizationResult_.has_value();
-
-    if (showSuggestions)
-        for (const auto& camera : optimizationResult_->placements)
-            planView_->drawSuggestedCamera(camera);
-
     for (const auto& camera : project_.cameras())
         planView_->drawCamera(camera, &camera == selected, project_, sliceZ_->value());
 
@@ -542,14 +574,27 @@ void MainWindow::redrawPlan()
         if (const auto segment = project_.bannedSegment(ban))
             planView_->drawSegment(*segment, ban.id, true, ban.id == selectedId_);
 
+    const auto& cameras = project_.cameras();
+    std::optional<VisibilityCalculator::ObstacleIndex> obstacles;
+    if (!cameras.empty() && !project_.targets().empty())
+        obstacles.emplace(project_.buildings(), project_.fences());
+
+    // Проверяет точку на её высоте для выбранной камеры или всего комплекта.
+    const auto covered = [&](const ObservationPoint& point) {
+        if (!obstacles)
+            return false;
+        if (selected)
+            return VisibilityCalculator::visible(*selected, point, *obstacles);
+        return std::any_of(cameras.begin(), cameras.end(), [&](const CameraPlacement& camera) {
+            return VisibilityCalculator::visible(camera, point, *obstacles);
+        });
+    };
+
     for (const auto& target : project_.targets())
     {
         if (const auto* point = std::get_if<ObservationPoint>(&target.geometry))
         {
-            const bool covered = showSuggestions || (selected && VisibilityCalculator::visible(
-                                                         *selected, *point, project_.buildings(), project_.fences()));
-
-            planView_->drawObservationPoint(point->position, covered, target.id);
+            planView_->drawObservationPoint(point->position, covered(*point), target.id);
         }
         else if (const auto* line = std::get_if<ObservationLine>(&target.geometry))
         {
@@ -558,11 +603,7 @@ void MainWindow::redrawPlan()
                                        target.id, false, target.id == selectedId_);
 
             for (const auto& sample : Project::sampleLine(*line))
-            {
-                const bool visible = showSuggestions || (selected && VisibilityCalculator::visible(
-                                                             *selected, sample, project_.buildings(), project_.fences()));
-                planView_->drawObservationPoint(sample.position, visible, target.id);
-            }
+                planView_->drawObservationPoint(sample.position, covered(sample), target.id);
         }
     }
 }
@@ -634,6 +675,7 @@ void MainWindow::addBuildingCorner(PlanPoint position)
 
     invalidateOptimization();
     firstBuildingCorner_.reset();
+
     redrawPlan();
     statusBar()->showMessage(tr("Здание добавлено. Укажите первый угол следующего."));
 }
@@ -701,6 +743,7 @@ void MainWindow::placeCamera(PlanPoint position)
             statusBar()->showMessage(
                 tr("Камера внутри здания. Выберите фасад или наружную точку."));
             return;
+
         }
 
         if (project_.isMountForbidden(mount->position))
@@ -768,6 +811,7 @@ void MainWindow::selectObject(PlanPoint point)
 
 // Возвращает здание по идентификатору выделения.
 const Building* MainWindow::selectedBuilding() const
+
 {
     const auto& buildings = project_.buildings();
     const auto found = std::find_if(
@@ -835,6 +879,7 @@ void MainWindow::updateInspector()
 
     case DrawingTool::Select:
         break;
+
     }
 
     QString name;
@@ -902,6 +947,7 @@ void MainWindow::updateInspector()
         if (pole.id == selectedId_)
         {
             name = tr("Опора");
+
             height = pole.heightMeters;
             minimum = 0.001;
         }
@@ -969,8 +1015,9 @@ void MainWindow::previewResize()
 
     const PlanPoint origin = bounds->start;
     const PlanPoint end{
+
         origin.xMeters + editWidth_->value(),
-        origin.yMeters + editLength_->value()
+            origin.yMeters + editLength_->value()
     };
 
     planView_->showBuildingPreview(origin, end);
@@ -1036,6 +1083,7 @@ void MainWindow::addLinePoint(PlanPoint point)
     {
         lineStart_ = point;
         statusBar()->showMessage(tr("Укажите конец линии. Esc — отмена."));
+
         return;
     }
 
@@ -1103,6 +1151,7 @@ void MainWindow::addBanAt(PlanPoint point)
 
     if (!project_.addFacadeBan(banAt(point)))
     {
+
         statusBar()->showMessage(tr("Протяните запрет дальше вдоль фасада."));
         return;
     }
@@ -1140,7 +1189,7 @@ void MainWindow::syncCameraList(PlanObjectId active)
 {
     const QSignalBlocker blocker(cameraList_);
     cameraList_->clear();
-    cameraList_->addItem(tr("Без выделения"));
+    cameraList_->addItem(tr("Все камеры"));
 
     int index = 0;
     for (const auto& camera : project_.cameras())
@@ -1170,6 +1219,7 @@ void MainWindow::deleteSelected()
                                                        tr("Камер на фасаде: %1. Они сохранят свои координаты.").arg(static_cast<qlonglong>(camerasOnWall)),
                                                        QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes)
             return;
+
     }
 
     const auto* camera = selectedCamera();
@@ -1184,5 +1234,3 @@ void MainWindow::deleteSelected()
     redrawPlan();
     statusBar()->showMessage(tr("Объект удалён. Ctrl+Z — восстановить."), 3000);
 }
-
-

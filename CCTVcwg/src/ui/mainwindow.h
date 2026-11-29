@@ -59,7 +59,7 @@ private:
     // Отображает найденный комплект или объясняет его отсутствие.
     void showOptimizationResult(OptimizationResult result);
 
-    // Сбрасывает результат, когда план изменился.
+    // Отменяет подбор по устаревшей копии плана.
     void invalidateOptimization();
 
     // Создаёт контекстную панель свойств.
@@ -132,6 +132,7 @@ private:
     QPushButton* deleteButton_ = nullptr;
     QDoubleSpinBox* lineStep_ = nullptr;
     QDoubleSpinBox* lineHeight_ = nullptr;
+
     QDoubleSpinBox* poleHeight_ = nullptr;
     // Формирует интервал на закреплённом фасаде.
     FacadeBan banAt(PlanPoint point) const;
@@ -152,7 +153,6 @@ private:
     QAction* optimizeAction_ = nullptr;
     QThread* optimizationThread_ = nullptr;
     std::atomic_bool optimizationCancelled_{false};
-    std::optional<OptimizationResult> optimizationResult_;
 
     QComboBox* cameraList_ = nullptr;
     QFormLayout* properties_ = nullptr;
@@ -178,4 +178,3 @@ private:
     std::optional<PlanPoint> fenceStart_;
     std::optional<PlanPoint> cameraOrigin_;
 };
-

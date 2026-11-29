@@ -65,6 +65,7 @@ QPainterPath footprintPath(const BuildingFootprint& part)
     appendRing(path, part.outerRing);
 
     for (const auto& hole : part.innerRings)
+
         appendRing(path, hole);
 
     return path;
@@ -132,6 +133,7 @@ QPainterPath coveragePath(const CameraPlacement& camera, const Project& project,
     const auto spans = [&](double angle) {
         return VisibilityCalculator::visibleRay(
             camera, angle, z, project.buildings(), project.fences());
+
     };
 
     QPainterPath path;
@@ -200,6 +202,7 @@ void PlanView::drawBackground(QPainter* painter, const QRectF& rect)
     const double step = pixelsPerMeter >= 8.0 ? 1.0 :
                             pixelsPerMeter >= 1.6 ? 5.0 : 10.0;
 
+
     QPen minor(QColor(100, 110, 120, 23));
     QPen major(QColor(100, 110, 120, 44));
     minor.setCosmetic(true);
@@ -266,6 +269,7 @@ void PlanView::drawObservationPoint(const PlanPoint& position, bool covered, Pla
 void PlanView::drawCamera(const CameraPlacement& camera, bool selected,
                           const Project& project, double z)
 {
+
     if (selected)
     {
         auto* coverage = scene()->addPath(
@@ -275,38 +279,27 @@ void PlanView::drawCamera(const CameraPlacement& camera, bool selected,
         coverage->setZValue(0.5);
     }
 
-    auto* marker = scene()->addRect(
-        -4, -4, 8, 8, QPen(Qt::NoPen), QBrush(QColor(42, 98, 180)));
+    QPainterPath symbol;
+    symbol.addRect(-4, -4, 8, 8);
+    symbol.moveTo(0, -4);
+    symbol.lineTo(0, -13);
+    symbol.moveTo(-3, -10);
+    symbol.lineTo(0, -13);
+    symbol.lineTo(3, -10);
 
+    const QColor color(42, 98, 180);
+    auto* marker = scene()->addPath(symbol, QPen(color, 1.5), QBrush(color));
     marker->setFlag(QGraphicsItem::ItemIgnoresTransformations);
     marker->setPos(toScenePoint(camera.pose.position));
+    marker->setRotation(camera.pose.azimuthDegrees);
     marker->setZValue(2.0);
     marker->setData(objectIdRole, QVariant::fromValue<qulonglong>(camera.id));
-}
-
-// Отображает предложенную установку цветным маркером и стрелкой азимута.
-void PlanView::drawSuggestedCamera(const CameraPlacement& camera)
-{
-    QPainterPath symbol;
-    symbol.addEllipse(QPointF(0, 0), 4, 4);
-    symbol.moveTo(0, -4);
-    symbol.lineTo(0, -19);
-    symbol.moveTo(-4, -14);
-    symbol.lineTo(0, -19);
-    symbol.lineTo(4, -14);
-
-    const QColor color(101, 57, 167);
-    auto* item = scene()->addPath(symbol, QPen(color, 2));
-    item->setFlag(QGraphicsItem::ItemIgnoresTransformations);
-    item->setPos(toScenePoint(camera.pose.position));
-    item->setRotation(camera.pose.azimuthDegrees);
-    item->setZValue(2.5);
-    item->setAcceptedMouseButtons(Qt::NoButton);
-    item->setToolTip(tr("Предложенная камера: %1. Азимут %2°, наклон %3°, высота %4 м.")
-                         .arg(QString::fromStdString(camera.model.name))
-                         .arg(camera.pose.azimuthDegrees, 0, 'f', 0)
-                         .arg(camera.pose.tiltDegrees, 0, 'f', 0)
-                         .arg(camera.pose.heightMeters, 0, 'f', 1));
+    marker->setToolTip(tr("Камера №%1. %2. Азимут %3°, наклон %4°, высота %5 м.")
+                           .arg(static_cast<qulonglong>(camera.id))
+                           .arg(QString::fromStdString(camera.model.name))
+                           .arg(camera.pose.azimuthDegrees, 0, 'f', 1)
+                           .arg(camera.pose.tiltDegrees, 0, 'f', 1)
+                           .arg(camera.pose.heightMeters, 0, 'f', 1));
 }
 
 // Обновляет предварительную область обзора.
@@ -344,6 +337,7 @@ void PlanView::drawFence(const Fence& fence)
 PlanObjectId PlanView::objectAt(PlanPoint point) const
 {
     const QPoint at = mapFromScene(toScenePoint(point));
+
     const QRect area(at - QPoint(3, 3), QSize(7, 7));
 
     for (const auto* item : items(area))
@@ -411,6 +405,7 @@ void PlanView::showFencePreview(const PlanSegment& segment, bool allowed)
     {
         fencePreview_ = scene()->addLine(line, pen);
         fencePreview_->setZValue(2.5);
+
         fencePreview_->setAcceptedMouseButtons(Qt::NoButton);
     }
 
@@ -479,6 +474,7 @@ void PlanView::wheelEvent(QWheelEvent* event)
     event->accept();
 }
 
+
 // Показывает высоту здания или ограждения возле курсора.
 bool PlanView::viewportEvent(QEvent* event)
 {
@@ -545,6 +541,7 @@ void PlanView::mouseMoveEvent(QMouseEvent* event)
 
     if (panning_)
     {
+
         const QPoint delta = point - panPosition_;
         panPosition_ = point;
         horizontalScrollBar()->setValue(horizontalScrollBar()->value() - delta.x());
@@ -612,6 +609,7 @@ void PlanView::drawPole(const MountPole& pole, bool selected)
     item->setFlag(QGraphicsItem::ItemIgnoresTransformations);
     item->setPos(toScenePoint(pole.position));
     item->setZValue(1.5);
+
     item->setData(objectIdRole, QVariant::fromValue<qulonglong>(pole.id));
     item->setToolTip(tr("Высота крепления %1 м").arg(pole.heightMeters));
 }
@@ -669,4 +667,3 @@ void PlanView::previewRoad(const Road& road, bool allowed)
                        .arg(road.widthMeters, 0, 'f', 2),
                    road.centerline.back());
 }
-
