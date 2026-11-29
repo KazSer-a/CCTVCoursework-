@@ -27,7 +27,10 @@ qt_add_executable(CCTVNSTU
     src/geometry/VisibilityCalculator.h
     src/geometry/VisibilityCalculator.cpp
 
+    src/optimization/CandidateGenerator.h
     src/optimization/CandidateGenerator.cpp
+    src/optimization/CameraOptimizer.h
+    src/optimization/CameraOptimizer.cpp
 )
 
 target_link_libraries(CCTVNSTU PRIVATE Qt::Core Qt::Widgets)
@@ -78,6 +81,20 @@ if(BUILD_TESTING)
     )
 
     add_test(NAME VisibilityTests COMMAND VisibilityTests)
+
+    add_executable(CandidateGeneratorTests
+        tests/CandidateGeneratorTests.cpp
+        src/optimization/CandidateGenerator.cpp
+        src/geometry/VisibilityCalculator.cpp
+        src/model/Project.cpp
+    )
+
+    set_target_properties(CandidateGeneratorTests PROPERTIES
+        AUTOMOC OFF
+        AUTOUIC OFF
+    )
+
+    add_test(NAME CandidateGeneratorTests COMMAND CandidateGeneratorTests)
 endif()
 
 install(TARGETS CCTVNSTU

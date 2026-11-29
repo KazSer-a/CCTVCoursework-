@@ -4,6 +4,7 @@
 
 #include <QMainWindow>
 
+#include <atomic>
 #include <optional>
 
 QT_BEGIN_NAMESPACE
@@ -14,11 +15,13 @@ class MainWindow;
 QT_END_NAMESPACE
 
 class PlanView;
+class QAction;
 class QComboBox;
 class QDoubleSpinBox;
 class QFormLayout;
 class QLabel;
 class QPushButton;
+class QThread;
 
 // Главное окно редактора плана.
 class MainWindow : public QMainWindow
@@ -49,6 +52,15 @@ private:
 
     // Создаёт панель инструментов.
     void setupDrawingTools();
+
+    // Запускает подбор в отдельном потоке или запрашивает его отмену.
+    void toggleOptimization();
+
+    // Отображает найденный комплект или объясняет его отсутствие.
+    void showOptimizationResult(OptimizationResult result);
+
+    // Сбрасывает результат, когда план изменился.
+    void invalidateOptimization();
 
     // Создаёт контекстную панель свойств.
     void setupHeights();
@@ -136,6 +148,11 @@ private:
     Ui::MainWindow* ui;
     Project project_;
     PlanView* planView_;
+
+    QAction* optimizeAction_ = nullptr;
+    QThread* optimizationThread_ = nullptr;
+    std::atomic_bool optimizationCancelled_{false};
+    std::optional<OptimizationResult> optimizationResult_;
 
     QComboBox* cameraList_ = nullptr;
     QFormLayout* properties_ = nullptr;

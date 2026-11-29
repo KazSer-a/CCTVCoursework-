@@ -56,7 +56,8 @@ enum class OptimizationStatus
     Feasible,
     Infeasible,
     TimedOut,
-    Cancelled
+    Cancelled,
+    CostOverflow
 };
 
 // Результат подбора оборудования.

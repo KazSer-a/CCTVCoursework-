@@ -3,6 +3,7 @@
 #include "PlanView.h"
 #include "ui_mainwindow.h"
 #include "../geometry/VisibilityCalculator.h"
+#include "../optimization/CameraOptimizer.h"
 
 #include <QAction>
 #include <QActionGroup>
@@ -18,12 +19,17 @@
 #include <QSignalBlocker>
 #include <QStatusBar>
 #include <QString>
+#include <QStringList>
+#include <QThread>
 #include <QToolBar>
 #include <QVBoxLayout>
 
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <exception>
+#include <memory>
+#include <set>
 #include <utility>
 #include <variant>
 
@@ -74,6 +80,11 @@ MainWindow::MainWindow(QWidget* parent)
 // Освобождает объект формы.
 MainWindow::~MainWindow()
 {
+    if (optimizationThread_)
+    {
+        optimizationCancelled_.store(true, std::memory_order_relaxed);
+        optimizationThread_->wait();
+    }
     delete ui;
 }
 
@@ -116,7 +127,138 @@ void MainWindow::setupDrawingTools()
     connect(cameraList_, &QComboBox::currentIndexChanged,
             this, &MainWindow::redrawPlan);
 
+    toolbar->addSeparator();
+    optimizeAction_ = toolbar->addAction(tr("Подобрать камеры"));
+    connect(optimizeAction_, &QAction::triggered, this, &MainWindow::toggleOptimization);
+
     select->setChecked(true);
+}
+
+// Запускает расчёт по копии плана, сохраняя доступ к интерфейсу.
+void MainWindow::toggleOptimization()
+{
+    if (optimizationThread_)
+    {
+        optimizationCancelled_.store(true, std::memory_order_relaxed);
+        optimizeAction_->setEnabled(false);
+        statusBar()->showMessage(tr("Отмена подбора камер…"));
+        return;
+    }
+
+    if (project_.targets().empty())
+    {
+        statusBar()->showMessage(tr("Добавьте точку или линию наблюдения перед подбором."));
+        return;
+    }
+
+    optimizationResult_.reset();
+    redrawPlan();
+    optimizationCancelled_.store(false, std::memory_order_relaxed);
+
+    auto result = std::make_shared<OptimizationResult>();
+    auto* worker = QThread::create([snapshot = project_, result, flag = &optimizationCancelled_]() {
+        try
+        {
+            // Учебный набор используется до подключения каталога.
+            const std::vector<CameraModel> models{
+                {1, "Обзорная", 350000, 30.0, 100.0, 60.0},
+                {2, "Универсальная", 600000, 60.0, 75.0, 45.0},
+                {3, "Дальняя", 950000, 120.0, 45.0, 30.0}
+            };
+            const auto candidates = CandidateGenerator::generate(snapshot, models, {}, flag);
+            *result = CameraOptimizer::solve(candidates, {}, flag);
+        }
+        catch (const std::exception&)
+        {
+            // Ошибка расчёта отображается в главном потоке.
+            result->status = OptimizationStatus::NotRun;
+        }
+    });
+    worker->setParent(this);
+    optimizationThread_ = worker;
+    connect(worker, &QThread::finished, this, [this, worker, result]() {
+        optimizationThread_ = nullptr;
+        worker->deleteLater();
+        optimizeAction_->setText(tr("Подобрать камеры"));
+        optimizeAction_->setEnabled(true);
+        if (optimizationCancelled_.load(std::memory_order_relaxed))
+            result->status = OptimizationStatus::Cancelled;
+        showOptimizationResult(std::move(*result));
+    }, Qt::QueuedConnection);
+
+    optimizeAction_->setText(tr("Отменить подбор"));
+    statusBar()->showMessage(tr("Выполняется подбор камер…"));
+    worker->start();
+}
+
+// Выводит итог поиска и показывает комплект при полном покрытии.
+void MainWindow::showOptimizationResult(OptimizationResult result)
+{
+    switch (result.status)
+    {
+    case OptimizationStatus::Optimal:
+    case OptimizationStatus::Feasible:
+    {
+        const auto price = result.totalPriceKopecks;
+        const QString amount = tr("%1,%2 ₽")
+                                   .arg(static_cast<qulonglong>(price / 100))
+                                   .arg(static_cast<qulonglong>(price % 100), 2, 10, QLatin1Char('0'));
+        const QString message = tr("Камер: %1. Стоимость: %2. %3")
+                                    .arg(static_cast<qulonglong>(result.placements.size()))
+                                    .arg(amount)
+                                    .arg(result.status == OptimizationStatus::Optimal
+                                             ? tr("Минимум среди проверенных вариантов доказан.")
+                                             : tr("Полное покрытие найдено. Минимум цены не доказан."));
+        optimizationResult_ = std::move(result);
+        const QSignalBlocker blocker(cameraList_);
+        cameraList_->setCurrentIndex(0);
+        redrawPlan();
+        statusBar()->showMessage(message);
+        break;
+    }
+
+    case OptimizationStatus::Infeasible:
+    {
+        std::set<PlanObjectId> targets;
+        for (const auto& sample : result.uncoveredSamples)
+            targets.insert(sample.targetId);
+
+        QStringList ids;
+        for (auto id : targets)
+        {
+            if (ids.size() == 10)
+            {
+                ids.append(tr("…"));
+                break;
+            }
+            ids.append(QString::number(static_cast<qulonglong>(id)));
+        }
+        statusBar()->showMessage(tr("Нет полного покрытия. Недоступных целей: %1. Номера: %2.")
+                                     .arg(static_cast<qulonglong>(targets.size())).arg(ids.join(tr(", "))));
+        break;
+    }
+
+    case OptimizationStatus::TimedOut:
+        statusBar()->showMessage(tr("Достигнут лимит расчёта. Комплект с полным покрытием не найден."));
+        break;
+    case OptimizationStatus::Cancelled:
+        statusBar()->showMessage(tr("Подбор камер отменён."));
+        break;
+    case OptimizationStatus::CostOverflow:
+        statusBar()->showMessage(tr("Стоимость комплекта превышает допустимый диапазон."));
+        break;
+    case OptimizationStatus::NotRun:
+        statusBar()->showMessage(tr("Не удалось выполнить подбор. Проверьте параметры плана."));
+        break;
+    }
+}
+
+// Отбрасывает предложения и останавливает расчёт по устаревшей копии плана.
+void MainWindow::invalidateOptimization()
+{
+    optimizationResult_.reset();
+    if (optimizationThread_)
+        optimizationCancelled_.store(true, std::memory_order_relaxed);
 }
 
 // Создаёт инспектор параметров инструмента или выбранного объекта.
@@ -350,6 +492,7 @@ void MainWindow::undoLastAction()
         return;
     }
 
+    invalidateOptimization();
     syncCameraList(active);
     selectedId_ = 0;
     updateInspector();
@@ -383,6 +526,11 @@ void MainWindow::redrawPlan()
         planView_->drawFence(fence);
 
     const auto* selected = selectedCamera();
+    const bool showSuggestions = !selected && optimizationResult_.has_value();
+
+    if (showSuggestions)
+        for (const auto& camera : optimizationResult_->placements)
+            planView_->drawSuggestedCamera(camera);
 
     for (const auto& camera : project_.cameras())
         planView_->drawCamera(camera, &camera == selected, project_, sliceZ_->value());
@@ -398,8 +546,8 @@ void MainWindow::redrawPlan()
     {
         if (const auto* point = std::get_if<ObservationPoint>(&target.geometry))
         {
-            const bool covered = selected && VisibilityCalculator::visible(
-                                     *selected, *point, project_.buildings(), project_.fences());
+            const bool covered = showSuggestions || (selected && VisibilityCalculator::visible(
+                                                         *selected, *point, project_.buildings(), project_.fences()));
 
             planView_->drawObservationPoint(point->position, covered, target.id);
         }
@@ -411,8 +559,8 @@ void MainWindow::redrawPlan()
 
             for (const auto& sample : Project::sampleLine(*line))
             {
-                const bool visible = selected && VisibilityCalculator::visible(
-                                         *selected, sample, project_.buildings(), project_.fences());
+                const bool visible = showSuggestions || (selected && VisibilityCalculator::visible(
+                                                             *selected, sample, project_.buildings(), project_.fences()));
                 planView_->drawObservationPoint(sample.position, visible, target.id);
             }
         }
@@ -434,6 +582,7 @@ void MainWindow::addObservationPoint(PlanPoint position)
         return;
     }
 
+    invalidateOptimization();
     redrawPlan();
 
     statusBar()->showMessage(
@@ -483,6 +632,7 @@ void MainWindow::addBuildingCorner(PlanPoint position)
         return;
     }
 
+    invalidateOptimization();
     firstBuildingCorner_.reset();
     redrawPlan();
     statusBar()->showMessage(tr("Здание добавлено. Укажите первый угол следующего."));
@@ -513,6 +663,7 @@ void MainWindow::addFencePoint(PlanPoint point)
         return;
     }
 
+    invalidateOptimization();
     fenceStart_.reset();
     redrawPlan();
     statusBar()->showMessage(tr("Ограждение добавлено."));
@@ -587,6 +738,7 @@ void MainWindow::placeCamera(PlanPoint position)
         return;
     }
 
+    invalidateOptimization();
     cameraList_->addItem(tr("Камера №%1").arg(static_cast<qulonglong>(*id)));
     cameraList_->setCurrentIndex(cameraList_->count() - 1);
 
@@ -841,6 +993,7 @@ void MainWindow::applyProperties()
             planView_->hidePreview();
             return;
         }
+        invalidateOptimization();
         redrawPlan();
         updateInspector();
         statusBar()->showMessage(tr("Ширина дороги изменена."), 3000);
@@ -870,6 +1023,7 @@ void MainWindow::applyProperties()
         return;
     }
 
+    invalidateOptimization();
     updateInspector();
     redrawPlan();
     statusBar()->showMessage(tr("Свойства сохранены."), 3000);
@@ -895,6 +1049,7 @@ void MainWindow::addLinePoint(PlanPoint point)
         return;
     }
 
+    invalidateOptimization();
     lineStart_.reset();
     redrawPlan();
     statusBar()->showMessage(tr("Линия наблюдения добавлена."), 3000);
@@ -908,6 +1063,7 @@ void MainWindow::addPoleAt(PlanPoint point)
         statusBar()->showMessage(tr("Выберите место опоры вне здания."));
         return;
     }
+    invalidateOptimization();
     redrawPlan();
     statusBar()->showMessage(tr("Монтажная опора добавлена."), 3000);
 }
@@ -950,6 +1106,7 @@ void MainWindow::addBanAt(PlanPoint point)
         statusBar()->showMessage(tr("Протяните запрет дальше вдоль фасада."));
         return;
     }
+    invalidateOptimization();
     banStart_.reset();
     redrawPlan();
     statusBar()->showMessage(tr("Запрет монтажа добавлен."), 3000);
@@ -972,6 +1129,7 @@ void MainWindow::addRoadPoint(PlanPoint point)
         statusBar()->showMessage(tr("Проверьте длину, ширину и пересечение со зданием."));
         return;
     }
+    invalidateOptimization();
     roadStart_.reset();
     redrawPlan();
     statusBar()->showMessage(tr("Дорога добавлена."), 3000);
@@ -1019,6 +1177,7 @@ void MainWindow::deleteSelected()
     if (!project_.deleteObject(selectedId_))
         return;
 
+    invalidateOptimization();
     selectedId_ = 0;
     syncCameraList(active);
     updateInspector();

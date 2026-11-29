@@ -16,6 +16,7 @@
 #include <QPen>
 #include <QRectF>
 #include <QScrollBar>
+#include <QString>
 #include <QToolTip>
 #include <QVariant>
 #include <QWheelEvent>
@@ -281,6 +282,31 @@ void PlanView::drawCamera(const CameraPlacement& camera, bool selected,
     marker->setPos(toScenePoint(camera.pose.position));
     marker->setZValue(2.0);
     marker->setData(objectIdRole, QVariant::fromValue<qulonglong>(camera.id));
+}
+
+// Отображает предложенную установку цветным маркером и стрелкой азимута.
+void PlanView::drawSuggestedCamera(const CameraPlacement& camera)
+{
+    QPainterPath symbol;
+    symbol.addEllipse(QPointF(0, 0), 4, 4);
+    symbol.moveTo(0, -4);
+    symbol.lineTo(0, -19);
+    symbol.moveTo(-4, -14);
+    symbol.lineTo(0, -19);
+    symbol.lineTo(4, -14);
+
+    const QColor color(101, 57, 167);
+    auto* item = scene()->addPath(symbol, QPen(color, 2));
+    item->setFlag(QGraphicsItem::ItemIgnoresTransformations);
+    item->setPos(toScenePoint(camera.pose.position));
+    item->setRotation(camera.pose.azimuthDegrees);
+    item->setZValue(2.5);
+    item->setAcceptedMouseButtons(Qt::NoButton);
+    item->setToolTip(tr("Предложенная камера: %1. Азимут %2°, наклон %3°, высота %4 м.")
+                         .arg(QString::fromStdString(camera.model.name))
+                         .arg(camera.pose.azimuthDegrees, 0, 'f', 0)
+                         .arg(camera.pose.tiltDegrees, 0, 'f', 0)
+                         .arg(camera.pose.heightMeters, 0, 'f', 1));
 }
 
 // Обновляет предварительную область обзора.
