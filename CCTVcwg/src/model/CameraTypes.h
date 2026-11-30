@@ -65,6 +65,7 @@ struct OptimizationResult
 {
     OptimizationStatus status = OptimizationStatus::NotRun;
     std::vector<CameraPlacement> placements;
+
     std::uint64_t totalPriceKopecks = 0;
     std::vector<CoverageSample> uncoveredSamples;
 };

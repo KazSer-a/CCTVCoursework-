@@ -1,5 +1,6 @@
 #include "PlanView.h"
 #include "../geometry/VisibilityCalculator.h"
+#include "../import/GeoJsonReader.h"
 
 #include <QApplication>
 #include <QBrush>
@@ -25,6 +26,11 @@
 #include <cmath>
 #include <cstddef>
 #include <vector>
+
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+
 
 namespace
 {
@@ -65,7 +71,6 @@ QPainterPath footprintPath(const BuildingFootprint& part)
     appendRing(path, part.outerRing);
 
     for (const auto& hole : part.innerRings)
-
         appendRing(path, hole);
 
     return path;
@@ -133,7 +138,6 @@ QPainterPath coveragePath(const CameraPlacement& camera, const Project& project,
     const auto spans = [&](double angle) {
         return VisibilityCalculator::visibleRay(
             camera, angle, z, project.buildings(), project.fences());
-
     };
 
     QPainterPath path;
@@ -193,15 +197,41 @@ PlanView::PlanView(QWidget* parent)
     centerOn(10.0, -10.0);
 }
 
+// Подготавливает фон карты и центрирует окно по границам области.
+void PlanView::showImportedMap(const ImportedMap& map)
+{
+    mapRoads_ = QPainterPath();
+    for (const auto& line : map.roads)
+    {
+        mapRoads_.moveTo(toScenePoint(line.front()));
+        for (std::size_t i = 1; i < line.size(); ++i)
+            mapRoads_.lineTo(toScenePoint(line[i]));
+    }
+
+    mapWater_ = QPainterPath();
+    for (const auto& part : map.water)
+        mapWater_.addPath(footprintPath(part));
+
+    const QRectF bounds = QRectF(toScenePoint(map.bounds.start),
+                                 toScenePoint(map.bounds.end)).normalized();
+    const double width = std::max(bounds.width(), 20.0);
+    const double height = std::max(bounds.height(), 20.0);
+    const double zoom = std::min(std::max(1, viewport()->width() - 48) / width,
+                                 std::max(1, viewport()->height() - 48) / height);
+    const double scale = std::clamp(zoom, 0.0001, 96.0);
+    mapMinimumZoom_ = std::min(0.8, scale);
+    setTransform(QTransform::fromScale(scale, scale));
+    centerOn(bounds.center());
+    viewport()->update();
+}
+
 // Рисует серую сетку с шагом, зависящим от масштаба.
 void PlanView::drawBackground(QPainter* painter, const QRectF& rect)
 {
     QGraphicsView::drawBackground(painter, rect);
 
     const double pixelsPerMeter = transform().m11();
-    const double step = pixelsPerMeter >= 8.0 ? 1.0 :
-                            pixelsPerMeter >= 1.6 ? 5.0 : 10.0;
-
+    const double step = std::max(1.0, std::pow(10.0, std::ceil(std::log10(8.0 / pixelsPerMeter))));
 
     QPen minor(QColor(100, 110, 120, 23));
     QPen major(QColor(100, 110, 120, 44));
@@ -227,6 +257,17 @@ void PlanView::drawBackground(QPainter* painter, const QRectF& rect)
         painter->drawLine(QLineF(rect.left(), y, rect.right(), y));
     }
 
+    painter->setRenderHint(QPainter::Antialiasing, true);
+    painter->setPen(Qt::NoPen);
+    painter->setBrush(QColor(196, 224, 239));
+    painter->drawPath(mapWater_);
+
+    QPen roads(QColor(161, 167, 176));
+    roads.setCosmetic(true);
+    roads.setWidthF(1.6);
+    painter->setPen(roads);
+    painter->setBrush(Qt::NoBrush);
+    painter->drawPath(mapRoads_);
     painter->restore();
 }
 
@@ -269,7 +310,6 @@ void PlanView::drawObservationPoint(const PlanPoint& position, bool covered, Pla
 void PlanView::drawCamera(const CameraPlacement& camera, bool selected,
                           const Project& project, double z)
 {
-
     if (selected)
     {
         auto* coverage = scene()->addPath(
@@ -337,7 +377,6 @@ void PlanView::drawFence(const Fence& fence)
 PlanObjectId PlanView::objectAt(PlanPoint point) const
 {
     const QPoint at = mapFromScene(toScenePoint(point));
-
     const QRect area(at - QPoint(3, 3), QSize(7, 7));
 
     for (const auto* item : items(area))
@@ -405,7 +444,6 @@ void PlanView::showFencePreview(const PlanSegment& segment, bool allowed)
     {
         fencePreview_ = scene()->addLine(line, pen);
         fencePreview_->setZValue(2.5);
-
         fencePreview_->setAcceptedMouseButtons(Qt::NoButton);
     }
 
@@ -460,7 +498,7 @@ void PlanView::wheelEvent(QWheelEvent* event)
     const QPoint position = event->position().toPoint();
     const QPointF anchor = mapToScene(position);
     const double current = transform().m11();
-    const double next = std::clamp(current * std::pow(1.15, delta / 120.0), 0.8, 96.0);
+    const double next = std::clamp(current * std::pow(1.15, delta / 120.0), mapMinimumZoom_, 96.0);
 
     const double factor = next / current;
     scale(factor, factor);
@@ -473,7 +511,6 @@ void PlanView::wheelEvent(QWheelEvent* event)
     emit cursorMoved(toPlanPoint(mapToScene(position)));
     event->accept();
 }
-
 
 // Показывает высоту здания или ограждения возле курсора.
 bool PlanView::viewportEvent(QEvent* event)
@@ -541,7 +578,6 @@ void PlanView::mouseMoveEvent(QMouseEvent* event)
 
     if (panning_)
     {
-
         const QPoint delta = point - panPosition_;
         panPosition_ = point;
         horizontalScrollBar()->setValue(horizontalScrollBar()->value() - delta.x());
@@ -609,7 +645,6 @@ void PlanView::drawPole(const MountPole& pole, bool selected)
     item->setFlag(QGraphicsItem::ItemIgnoresTransformations);
     item->setPos(toScenePoint(pole.position));
     item->setZValue(1.5);
-
     item->setData(objectIdRole, QVariant::fromValue<qulonglong>(pole.id));
     item->setToolTip(tr("Высота крепления %1 м").arg(pole.heightMeters));
 }
@@ -666,4 +701,152 @@ void PlanView::previewRoad(const Road& road, bool allowed)
     showDimensions(tr("%1 м × %2 м").arg(QLineF(a, b).length(), 0, 'f', 2)
                        .arg(road.widthMeters, 0, 'f', 2),
                    road.centerline.back());
+}
+
+// Переносит камеры и рассчитанные зоны из локальной системы на веб-карту.
+QByteArray PlanView::satelliteMapHtml(const Project& project, double heightMeters) const
+{
+    const auto& reference = project.mapReference();
+    if (!reference)
+        return {};
+
+    constexpr double degreesToRadians = 0.017453292519943295;
+    constexpr double semiMajor = 6378137.0;
+    constexpr double eccentricitySquared = 0.0066943799901413165;
+
+    const double latitude = reference->originLatitudeDegrees;
+    const double longitude = reference->originLongitudeDegrees;
+    const double radians = latitude * degreesToRadians;
+    const double sine = std::sin(radians);
+    const double denominator = std::sqrt(1.0 - eccentricitySquared * sine * sine);
+    const double metersPerLongitude = semiMajor * std::cos(radians)
+                                      * degreesToRadians / denominator;
+    const double metersPerLatitude = semiMajor * (1.0 - eccentricitySquared)
+                                     * degreesToRadians / (denominator * denominator * denominator);
+
+    if (metersPerLongitude < 1e-6)
+        return {};
+
+    // Пересчитывает координаты сцены в пару «широта, долгота».
+    const auto toLatLng = [&](const QPointF& point) {
+        return QJsonArray{
+            latitude - point.y() / metersPerLatitude,
+            longitude + point.x() / metersPerLongitude
+        };
+    };
+
+    QJsonArray cameras;
+    for (const auto& camera : project.cameras())
+    {
+        QJsonArray rings;
+        const auto area = coveragePath(camera, project, heightMeters);
+        for (const auto& polygon : area.toFillPolygons())
+        {
+            if (polygon.size() < 3)
+                continue;
+
+            QJsonArray ring;
+            for (const auto& point : polygon)
+                ring.append(toLatLng(point));
+
+            rings.append(QJsonValue(ring));
+        }
+
+        cameras.append(QJsonObject{
+            {QStringLiteral("id"), QString::number(static_cast<qulonglong>(camera.id))},
+            {QStringLiteral("position"), toLatLng(toScenePoint(camera.pose.position))},
+            {QStringLiteral("height"), camera.pose.heightMeters},
+            {QStringLiteral("azimuth"), camera.pose.azimuthDegrees},
+            {QStringLiteral("rings"), rings}
+        });
+    }
+
+    const QJsonObject data{
+        {QStringLiteral("center"), QJsonArray{latitude, longitude}},
+        {QStringLiteral("slice"), heightMeters},
+        {QStringLiteral("cameras"), cameras}
+    };
+
+    QByteArray html = R"HTML(<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Камеры на спутниковой карте</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+      integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="">
+<style>
+html, body { height: 100%; margin: 0; }
+body { display: flex; flex-direction: column; font: 15px system-ui, sans-serif; }
+header { padding: 10px 14px; }
+#map { flex: 1; }
+</style>
+</head>
+<body>
+<header id="summary"></header>
+<div id="map"></div>
+<script id="project-data" type="application/json">)HTML";
+
+    html += QJsonDocument(data).toJson(QJsonDocument::Compact);
+
+    html += R"HTML(</script>
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+        integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
+<script>
+const summary = document.getElementById('summary');
+
+if (typeof L === 'undefined') {
+    summary.textContent = 'Не удалось загрузить карту. Проверьте подключение к интернету.';
+} else {
+    const data = JSON.parse(document.getElementById('project-data').textContent);
+    summary.textContent = 'Камер: ' + data.cameras.length
+        + ' · Высота среза: ' + data.slice + ' м';
+
+    const map = L.map('map').setView(data.center, 17);
+    L.tileLayer('https://services.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', {
+        maxNativeZoom: 19,
+        maxZoom: 21,
+        attribution: 'Esri, Vantor, Earthstar Geographics и сообщество GIS'
+    }).addTo(map);
+
+    const zones = L.featureGroup().addTo(map);
+    const cameras = L.featureGroup().addTo(map);
+
+    for (const camera of data.cameras) {
+        const label = 'Камера №' + camera.id + ' · Высота: ' + camera.height
+            + ' м · Азимут: ' + camera.azimuth + '°';
+
+        if (camera.rings.length) {
+            L.polygon(camera.rings, {
+                color: '#38bdf8',
+                weight: 2,
+                fillOpacity: 0.28,
+                fillRule: 'evenodd'
+            }).addTo(zones);
+        }
+
+        L.circleMarker(camera.position, {
+            radius: 6,
+            color: '#fff',
+            weight: 2,
+            fillColor: '#075985',
+            fillOpacity: 1
+        }).bindTooltip(label).addTo(cameras);
+    }
+
+    L.control.layers({}, { 'Камеры': cameras, 'Зоны обзора': zones }, {
+        collapsed: false
+    }).addTo(map);
+
+    const bounds = cameras.getBounds();
+    if (zones.getBounds().isValid())
+        bounds.extend(zones.getBounds());
+    if (bounds.isValid())
+        map.fitBounds(bounds, { padding: [28, 28], maxZoom: 19 });
+}
+</script>
+</body>
+</html>)HTML";
+
+    return html;
 }

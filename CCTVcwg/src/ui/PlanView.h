@@ -3,8 +3,11 @@
 #include "../model/Project.h"
 
 #include <QGraphicsView>
+#include <QPainterPath>
 #include <QPoint>
+#include <QByteArray>
 
+struct ImportedMap;
 class QGraphicsLineItem;
 class QGraphicsPathItem;
 class QGraphicsRectItem;
@@ -20,6 +23,9 @@ class PlanView : public QGraphicsView
 public:
     // Создаёт сцену плана.
     explicit PlanView(QWidget* parent = nullptr);
+
+    // Обновляет подложку и вписывает импортированную область в окно.
+    void showImportedMap(const ImportedMap& map);
 
     // Отображает здание и выделяет его контур при выборе.
     void drawBuilding(const Building& building, bool selected = false);
@@ -66,9 +72,11 @@ public:
     // Скрывает элементы предварительного построения.
     void hidePreview();
 
-
     // Очищает сцену.
     void clearPlan();
+
+    // Формирует веб-карту с камерами и зонами обзора на заданной высоте.
+    QByteArray satelliteMapHtml(const Project& project, double heightMeters) const;
 
 signals:
     // Передаёт координаты нажатия мыши.
@@ -103,6 +111,9 @@ private:
     // Показывает размеры рядом с точкой построения.
     void showDimensions(const QString& text, PlanPoint position);
 
+    double mapMinimumZoom_ = 0.8;
+    QPainterPath mapRoads_;
+    QPainterPath mapWater_;
     QLabel* dimensions_ = nullptr;
     QPoint pressPosition_;
     QPoint panPosition_;

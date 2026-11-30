@@ -10,6 +10,12 @@
 class Project
 {
 public:
+    // Задаёт географический центр метрической системы проекта.
+    void setMapReference(MapReference reference) { mapReference_ = reference; }
+
+    // Возвращает географический центр импортированного плана.
+    const std::optional<MapReference>& mapReference() const { return mapReference_; }
+
     // Проверяет и добавляет здание.
     std::optional<PlanObjectId> addBuilding(Building building);
 
@@ -126,6 +132,7 @@ private:
     std::vector<FacadeBan> bans_;
     std::vector<Deletion> deletions_;
 
+    std::optional<MapReference> mapReference_;
     PlanObjectId nextId_ = 1;
     std::vector<Building> buildings_;
     std::vector<ObservationTarget> targets_;

@@ -3,6 +3,7 @@
 #include "PlanView.h"
 #include "ui_mainwindow.h"
 #include "../geometry/VisibilityCalculator.h"
+#include "../import/GeoJsonReader.h"
 #include "../optimization/CameraOptimizer.h"
 
 #include <QAction>
@@ -10,7 +11,10 @@
 #include <QComboBox>
 #include <QDockWidget>
 #include <QDoubleSpinBox>
+#include <QFileDialog>
 #include <QFormLayout>
+#include <QMenu>
+#include <QMenuBar>
 #include <QKeySequence>
 #include <QLabel>
 #include <QMessageBox>
@@ -33,6 +37,10 @@
 #include <tuple>
 #include <utility>
 #include <variant>
+#include <QDesktopServices>
+#include <QSaveFile>
+#include <QTemporaryDir>
+#include <QUrl>
 
 namespace
 {
@@ -66,7 +74,6 @@ MainWindow::MainWindow(QWidget* parent)
     connect(planView_, &PlanView::cursorMoved,
             this, &MainWindow::updateDrawingPreview);
 
-
     // Завершает установку камеры при отпускании кнопки мыши.
     connect(planView_, &PlanView::dragFinished, this, [this](PlanPoint point) {
         if (drawingTool_ == DrawingTool::Camera && cameraOrigin_)
@@ -79,6 +86,45 @@ MainWindow::MainWindow(QWidget* parent)
 
     setupHeights();
     setupDrawingTools();
+
+    auto* fileMenu = menuBar()->addMenu(tr("Файл"));
+    auto* importAction = fileMenu->addAction(tr("Импорт GeoJSON…"));
+    connect(importAction, &QAction::triggered, this, &MainWindow::importGeoJson);
+
+    auto* satelliteAction = fileMenu->addAction(tr("Открыть спутниковую карту"));
+    connect(satelliteAction, &QAction::triggered, this, [this] {
+        if (!project_.mapReference())
+        {
+            statusBar()->showMessage(tr("Сначала импортируйте участок из GeoJSON."));
+            return;
+        }
+
+        static QTemporaryDir previewDirectory;
+        const auto html = planView_->satelliteMapHtml(project_, sliceZ_->value());
+
+        if (html.isEmpty() || !previewDirectory.isValid())
+        {
+            statusBar()->showMessage(tr("Не удалось сформировать спутниковую карту."));
+            return;
+        }
+
+        const auto path = previewDirectory.filePath(QStringLiteral("satellite.html"));
+        QSaveFile file(path);
+
+        if (!file.open(QIODevice::WriteOnly) ||
+            file.write(html) != html.size() || !file.commit())
+        {
+            statusBar()->showMessage(tr("Не удалось записать спутниковую карту."));
+            return;
+        }
+
+        if (!QDesktopServices::openUrl(QUrl::fromLocalFile(path)))
+            statusBar()->showMessage(tr("Не удалось открыть спутниковую карту в браузере."));
+    });
+
+    mapAttribution_ = new QLabel(tr("© OpenStreetMap contributors"), this);
+    statusBar()->addPermanentWidget(mapAttribution_);
+    mapAttribution_->hide();
 
     auto* remove = new QShortcut(QKeySequence(Qt::Key_Delete), planView_);
     remove->setContext(Qt::WidgetWithChildrenShortcut);
@@ -94,7 +140,7 @@ MainWindow::MainWindow(QWidget* parent)
 }
 
 // Освобождает объект формы.
-MainWindow::~MainWindow()
+    MainWindow::~MainWindow()
 {
     if (optimizationThread_)
     {
@@ -134,7 +180,6 @@ void MainWindow::setupDrawingTools()
     addTool(tr("Дорога"), DrawingTool::Road);
     addTool(tr("Камера"), DrawingTool::Camera);
 
-
     toolbar->addSeparator();
     cameraList_ = new QComboBox(toolbar);
     cameraList_->setToolTip(tr("Выберите камеру, чтобы увидеть сектор обзора"));
@@ -149,6 +194,48 @@ void MainWindow::setupDrawingTools()
     connect(optimizeAction_, &QAction::triggered, this, &MainWindow::toggleOptimization);
 
     select->setChecked(true);
+}
+
+// Загружает новую карту только после проверки файла и подтверждения замены.
+void MainWindow::importGeoJson()
+{
+    const QString path = QFileDialog::getOpenFileName(
+        this, tr("Импорт GeoJSON"), {}, tr("GeoJSON (*.geojson *.json)"));
+    if (path.isEmpty())
+        return;
+
+    QString error;
+    auto imported = GeoJsonReader::read(path, error);
+    if (!imported)
+    {
+        QMessageBox::warning(this, tr("Импорт GeoJSON"), error);
+        return;
+    }
+
+    if (project_.mapReference() || !project_.buildings().empty() || !project_.targets().empty() ||
+        !project_.cameras().empty() || !project_.fences().empty() || !project_.poles().empty() ||
+        !project_.roads().empty())
+    {
+        const auto answer = QMessageBox::question(this, tr("Импорт GeoJSON"),
+                                                  tr("Импорт заменит текущий план. Продолжить?"), QMessageBox::Yes | QMessageBox::Cancel,
+                                                  QMessageBox::Cancel);
+        if (answer != QMessageBox::Yes)
+            return;
+    }
+
+    invalidateOptimization();
+    project_ = std::move(imported->project);
+    syncCameraList(0);
+    selectDrawingTool(drawingTool_);
+    planView_->showImportedMap(*imported);
+    mapAttribution_->show();
+    statusBar()->showMessage(tr("Зданий: %1. Без указанной высоты: %2. Линий дорог: %3. "
+                                "Водных контуров: %4. Пропущено объектов: %5.")
+                                 .arg(static_cast<qulonglong>(project_.buildings().size()))
+                                 .arg(static_cast<qulonglong>(imported->unknownBuildingHeights))
+                                 .arg(static_cast<qulonglong>(imported->roads.size()))
+                                 .arg(static_cast<qulonglong>(imported->water.size()))
+                                 .arg(static_cast<qulonglong>(imported->skippedObjects)));
 }
 
 // Запускает расчёт по копии плана, сохраняя доступ к интерфейсу.
@@ -268,7 +355,6 @@ void MainWindow::showOptimizationResult(OptimizationResult result)
             ids.append(QString::number(static_cast<qulonglong>(id)));
         }
         statusBar()->showMessage(tr("Нет полного покрытия. Недоступных целей: %1. Номера: %2.")
-
                                      .arg(static_cast<qulonglong>(targets.size())).arg(ids.join(tr(", "))));
         break;
     }
@@ -336,7 +422,6 @@ void MainWindow::setupHeights()
     fenceZ_ = field(tr("Высота"), 0.01, 1000.0, 2.0, meters);
     sliceZ_ = field(tr("Высота среза"), 0.0, 1000.0, 1.5, meters);
     editWidth_ = field(tr("Ширина"), 0.001, 200000.0, 1.0, meters, 3);
-
     editLength_ = field(tr("Длина"), 0.001, 200000.0, 1.0, meters, 3);
     editHeight_ = field(tr("Высота"), 0.0, 1000.0, 0.0, meters, 3);
 
@@ -404,7 +489,6 @@ void MainWindow::selectDrawingTool(DrawingTool tool)
         break;
 
     case DrawingTool::Building:
-
         statusBar()->showMessage(tr("Укажите первый угол здания."));
         break;
 
@@ -472,7 +556,6 @@ void MainWindow::updateDrawingPreview(PlanPoint position)
     {
         const Road road{0, {*roadStart_, position}, roadWidth_->value()};
         planView_->previewRoad(road, project_.canPlaceRoad(road));
-
         return;
     }
 
@@ -540,7 +623,6 @@ void MainWindow::undoLastAction()
 // Возвращает камеру по строке списка покрытия.
 const CameraPlacement* MainWindow::selectedCamera() const
 {
-
     const int index = cameraList_->currentIndex() - 1;
 
     if (index < 0 || static_cast<std::size_t>(index) >= project_.cameras().size())
@@ -675,7 +757,6 @@ void MainWindow::addBuildingCorner(PlanPoint position)
 
     invalidateOptimization();
     firstBuildingCorner_.reset();
-
     redrawPlan();
     statusBar()->showMessage(tr("Здание добавлено. Укажите первый угол следующего."));
 }
@@ -743,7 +824,6 @@ void MainWindow::placeCamera(PlanPoint position)
             statusBar()->showMessage(
                 tr("Камера внутри здания. Выберите фасад или наружную точку."));
             return;
-
         }
 
         if (project_.isMountForbidden(mount->position))
@@ -811,7 +891,6 @@ void MainWindow::selectObject(PlanPoint point)
 
 // Возвращает здание по идентификатору выделения.
 const Building* MainWindow::selectedBuilding() const
-
 {
     const auto& buildings = project_.buildings();
     const auto found = std::find_if(
@@ -879,7 +958,6 @@ void MainWindow::updateInspector()
 
     case DrawingTool::Select:
         break;
-
     }
 
     QString name;
@@ -947,7 +1025,6 @@ void MainWindow::updateInspector()
         if (pole.id == selectedId_)
         {
             name = tr("Опора");
-
             height = pole.heightMeters;
             minimum = 0.001;
         }
@@ -1015,9 +1092,8 @@ void MainWindow::previewResize()
 
     const PlanPoint origin = bounds->start;
     const PlanPoint end{
-
         origin.xMeters + editWidth_->value(),
-            origin.yMeters + editLength_->value()
+        origin.yMeters + editLength_->value()
     };
 
     planView_->showBuildingPreview(origin, end);
@@ -1083,7 +1159,6 @@ void MainWindow::addLinePoint(PlanPoint point)
     {
         lineStart_ = point;
         statusBar()->showMessage(tr("Укажите конец линии. Esc — отмена."));
-
         return;
     }
 
@@ -1151,7 +1226,6 @@ void MainWindow::addBanAt(PlanPoint point)
 
     if (!project_.addFacadeBan(banAt(point)))
     {
-
         statusBar()->showMessage(tr("Протяните запрет дальше вдоль фасада."));
         return;
     }
@@ -1219,7 +1293,6 @@ void MainWindow::deleteSelected()
                                                        tr("Камер на фасаде: %1. Они сохранят свои координаты.").arg(static_cast<qlonglong>(camerasOnWall)),
                                                        QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes)
             return;
-
     }
 
     const auto* camera = selectedCamera();
@@ -1233,4 +1306,4 @@ void MainWindow::deleteSelected()
     updateInspector();
     redrawPlan();
     statusBar()->showMessage(tr("Объект удалён. Ctrl+Z — восстановить."), 3000);
-}
+};

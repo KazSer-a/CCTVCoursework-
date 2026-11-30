@@ -66,6 +66,7 @@ void removeCovered(Mask& missing, const Mask& coverage)
         missing[i] &= ~coverage[i];
 }
 
+
 // Проверяет, остались ли точки вне покрытия.
 bool emptyMask(const Mask& missing)
 {
@@ -132,6 +133,7 @@ void greedyCover(const CandidateResult& input, Mask missing, Best& best,
                 ratio = score;
                 choice = i;
             }
+
         }
         if (choice == input.candidates.size())
             return;
@@ -199,6 +201,7 @@ bool exactCover(const CandidateResult& input, const Mask& required, Best& best,
 
     std::vector<std::size_t> byCount(choices.size());
     std::iota(byCount.begin(), byCount.end(), std::size_t{0});
+
     std::stable_sort(byCount.begin(), byCount.end(), [&](auto a, auto b) {
         return choices[a].size() < choices[b].size();
     });
@@ -266,6 +269,7 @@ OptimizationResult makeResult(const CandidateResult& input, const Best& best, Op
 OptimizationResult CameraOptimizer::solve(const CandidateResult& input,
                                           const OptimizationOptions& options,
                                           const std::atomic_bool* cancelled)
+
 {
     if (isCancelled(cancelled) || input.status == CandidateStatus::Cancelled)
         return makeResult(input, {}, OptimizationStatus::Cancelled);

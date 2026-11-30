@@ -27,6 +27,9 @@ qt_add_executable(CCTVNSTU
     src/geometry/VisibilityCalculator.h
     src/geometry/VisibilityCalculator.cpp
 
+    src/import/GeoJsonReader.h
+    src/import/GeoJsonReader.cpp
+
     src/optimization/CandidateGenerator.h
     src/optimization/CandidateGenerator.cpp
     src/optimization/CameraOptimizer.h

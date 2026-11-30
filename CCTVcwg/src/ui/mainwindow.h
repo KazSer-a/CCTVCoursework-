@@ -53,6 +53,9 @@ private:
     // Создаёт панель инструментов.
     void setupDrawingTools();
 
+    // Загружает локальную карту в новый план.
+    void importGeoJson();
+
     // Запускает подбор в отдельном потоке или запрашивает его отмену.
     void toggleOptimization();
 
@@ -132,7 +135,6 @@ private:
     QPushButton* deleteButton_ = nullptr;
     QDoubleSpinBox* lineStep_ = nullptr;
     QDoubleSpinBox* lineHeight_ = nullptr;
-
     QDoubleSpinBox* poleHeight_ = nullptr;
     // Формирует интервал на закреплённом фасаде.
     FacadeBan banAt(PlanPoint point) const;
@@ -156,6 +158,7 @@ private:
 
     QComboBox* cameraList_ = nullptr;
     QFormLayout* properties_ = nullptr;
+    QLabel* mapAttribution_ = nullptr;
     QLabel* propertiesTitle_ = nullptr;
     QLabel* propertiesMessage_ = nullptr;
     QPushButton* apply_ = nullptr;
