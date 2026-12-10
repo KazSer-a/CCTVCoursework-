@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <iterator>
 #include <utility>
 
 namespace
@@ -17,9 +18,10 @@ constexpr auto maxFileBytes = 24 * 1024 * 1024;
 constexpr auto maxFeatures = 50000;
 constexpr std::size_t maxVertices = 300000;
 constexpr std::size_t maxBuildingVertices = 2048;
-constexpr std::uint64_t maxBuildingWork = 50000000;
+constexpr std::uint64_t maxPolygonWork = 50000000;
 constexpr double degreesToRadians = 0.017453292519943295;
 constexpr double halfExtentMeters = 100000.0;
+constexpr double fallbackBuildingHeightMeters = 15.0;
 
 // Хранит координаты позиции GeoJSON в градусах.
 struct GeoPoint
@@ -34,7 +36,7 @@ using GeoPolygon = std::vector<GeoLine>;
 // Хранит проверенную исходную геометрию тематического объекта.
 struct Feature
 {
-    enum class Kind { Building, Road, Water };
+    enum class Kind { Building, Road, Water, Waterway };
 
     Kind kind;
     std::vector<GeoPolygon> shapes;
@@ -72,7 +74,7 @@ bool tagged(const QJsonObject& properties, const QString& key)
     return value.isString() && !value.toString().isEmpty() && value.toString() != QStringLiteral("no");
 }
 
-// Читает явную высоту здания в метрах.
+// Читает явную высоту или оценивает её по числу надземных этажей.
 std::optional<double> buildingHeight(const QJsonObject& properties)
 {
     const auto value = property(properties, QStringLiteral("height"));
@@ -85,6 +87,14 @@ std::optional<double> buildingHeight(const QJsonObject& properties)
     const double height = text.trimmed().toDouble(&ok);
     if (ok && std::isfinite(height) && height > 0.0)
         return height;
+
+    constexpr double metersPerLevel = 3.0;
+    const auto valueLevels = property(properties, QStringLiteral("building:levels"));
+    const double levels = valueLevels.isDouble() ? valueLevels.toDouble()
+                                                   : valueLevels.toString().trimmed().toDouble();
+    const double estimate = levels * metersPerLevel;
+    if (levels > 0.0 && std::isfinite(estimate) && std::floor(levels) == levels)
+        return estimate;
     return std::nullopt;
 }
 
@@ -152,7 +162,7 @@ bool readShape(const QJsonObject& geometry, std::size_t limit, Feature& feature)
 {
     const auto type = geometry.value(QStringLiteral("type")).toString();
     const auto values = geometry.value(QStringLiteral("coordinates")).toArray();
-    if (feature.kind == Feature::Kind::Road)
+    if (feature.kind == Feature::Kind::Road || feature.kind == Feature::Kind::Waterway)
     {
         QJsonArray lines;
         if (type == QStringLiteral("LineString"))
@@ -191,6 +201,11 @@ std::optional<Feature::Kind> featureKind(const QJsonObject& properties)
     if (property(properties, QStringLiteral("natural")).toString() == QStringLiteral("water") ||
         property(properties, QStringLiteral("waterway")).toString() == QStringLiteral("riverbank"))
         return Feature::Kind::Water;
+    const auto waterway = property(properties, QStringLiteral("waterway")).toString();
+    if (waterway == QStringLiteral("river") || waterway == QStringLiteral("stream") ||
+        waterway == QStringLiteral("canal") || waterway == QStringLiteral("drain") ||
+        waterway == QStringLiteral("ditch"))
+        return Feature::Kind::Waterway;
     return std::nullopt;
 }
 
@@ -227,9 +242,74 @@ BuildingFootprint projectPolygon(const GeoPolygon& polygon, const Projection& pr
         footprint.innerRings.push_back(projectLine(polygon[i], projection));
     return footprint;
 }
+
+// Накапливает границы с учётом перехода через антимеридиан.
+void extendBounds(const Feature& feature, double origin, GeoPoint& low, GeoPoint& high)
+{
+    for (const auto& polygon : feature.shapes)
+        for (const auto& line : polygon)
+            for (const auto point : line)
+            {
+                const double lon = origin + std::remainder(point.longitude - origin, 360.0);
+                low.longitude = std::min(low.longitude, lon);
+                high.longitude = std::max(high.longitude, lon);
+                low.latitude = std::min(low.latitude, point.latitude);
+                high.latitude = std::max(high.latitude, point.latitude);
+            }
 }
 
-// Читает файл, устанавливает геопривязку и проверяет импортируемые здания.
+// Строит локальную систему по центру вычисленных границ.
+Projection centeredProjection(GeoPoint low, GeoPoint high)
+{
+    return localProjection({
+        (low.latitude + high.latitude) / 2.0,
+        std::remainder((low.longitude + high.longitude) / 2.0, 360.0)
+    });
+}
+
+// Переводит все части многополигона в координаты плана.
+std::vector<BuildingFootprint> projectPolygonParts(const Feature& feature, const Projection& projection)
+{
+    std::vector<BuildingFootprint> parts;
+    parts.reserve(feature.shapes.size());
+    for (const auto& polygon : feature.shapes)
+        parts.push_back(projectPolygon(polygon, projection));
+    return parts;
+}
+
+// Создаёт здание из всех частей метрической геометрии.
+Building projectBuilding(const Feature& feature, const Projection& projection)
+{
+    Building building;
+    building.heightMeters = feature.heightMeters.value_or(fallbackBuildingHeightMeters);
+    building.footprints = projectPolygonParts(feature, projection);
+    return building;
+}
+
+// Проверяет контур до того, как он повлияет на положение и границы карты.
+bool validPolygonShape(const Feature& feature, std::size_t vertexLimit)
+{
+    const auto first = feature.shapes.front().front().front();
+    auto low = first;
+    auto high = first;
+    extendBounds(feature, first.longitude, low, high);
+    auto projection = centeredProjection(low, high);
+    // Проверяет форму крупных объектов в уменьшенном масштабе.
+    // Ограничение размеров карты затем применяется к реальным координатам.
+    projection.metersPerLongitudeDegree = std::max(projection.metersPerLongitudeDegree, 1e-6);
+    const double scale = std::max({1.0,
+        (high.longitude - low.longitude) * projection.metersPerLongitudeDegree / halfExtentMeters,
+        (high.latitude - low.latitude) * projection.metersPerLatitudeDegree / halfExtentMeters});
+    projection.metersPerLongitudeDegree /= scale;
+    projection.metersPerLatitudeDegree /= scale;
+
+    auto parts = projectPolygonParts(feature, projection);
+    return Project::validatePolygonParts(parts, vertexLimit);
+}
+
+}
+
+// Читает файл, проверяет контуры и устанавливает геопривязку.
 std::optional<ImportedMap> GeoJsonReader::read(const QString& path, QString& error)
 {
     error.clear();
@@ -267,6 +347,7 @@ std::optional<ImportedMap> GeoJsonReader::read(const QString& path, QString& err
     std::vector<Feature> features;
     std::size_t vertices = 0;
     std::uint64_t buildingWork = 0;
+    std::uint64_t waterWork = 0;
     for (const auto value : values)
     {
         const auto object = value.toObject();
@@ -278,19 +359,38 @@ std::optional<ImportedMap> GeoJsonReader::read(const QString& path, QString& err
             continue;
         }
         const bool building = *kind == Feature::Kind::Building;
+        const bool polygon = building || *kind == Feature::Kind::Water;
+        const auto vertexLimit = building ? maxBuildingVertices : maxVertices;
         Feature feature{*kind, {}, building ? buildingHeight(properties) : std::nullopt};
-        if (!readShape(object.value(QStringLiteral("geometry")).toObject(),
-                       building ? maxBuildingVertices : maxVertices, feature))
+        if (!readShape(object.value(QStringLiteral("geometry")).toObject(), vertexLimit, feature))
         {
             ++result.skippedObjects;
             continue;
         }
 
         vertices += feature.vertices;
-        if (building)
-            buildingWork += std::uint64_t(feature.vertices) * feature.vertices;
-        if (vertices > maxVertices || buildingWork > maxBuildingWork)
+        if (vertices > maxVertices)
             return fail("Слишком сложная геометрия. Выберите меньшую область карты.");
+        if (polygon)
+        {
+            const auto work = std::uint64_t(feature.vertices) * feature.vertices;
+            auto& checkedWork = building ? buildingWork : waterWork;
+            if (work > maxPolygonWork - checkedWork)
+            {
+                if (building)
+                    return fail("Слишком сложная геометрия. Выберите меньшую область карты.");
+
+                // Сложный водный объект пропускается, чтобы не блокировать импорт подложки.
+                ++result.skippedObjects;
+                continue;
+            }
+            checkedWork += work;
+        }
+        if (polygon && !validPolygonShape(feature, vertexLimit))
+        {
+            ++result.skippedObjects;
+            continue;
+        }
         features.push_back(std::move(feature));
     }
     if (features.empty())
@@ -300,21 +400,9 @@ std::optional<ImportedMap> GeoJsonReader::read(const QString& path, QString& err
     GeoPoint low = first;
     GeoPoint high = first;
     for (const auto& feature : features)
-        for (const auto& polygon : feature.shapes)
-            for (const auto& line : polygon)
-                for (const auto point : line)
-                {
-                    const double lon = first.longitude + std::remainder(point.longitude - first.longitude, 360.0);
-                    low.longitude = std::min(low.longitude, lon);
-                    high.longitude = std::max(high.longitude, lon);
-                    low.latitude = std::min(low.latitude, point.latitude);
-                    high.latitude = std::max(high.latitude, point.latitude);
-                }
+        extendBounds(feature, first.longitude, low, high);
 
-    const auto projection = localProjection({
-        (low.latitude + high.latitude) / 2.0,
-        std::remainder((low.longitude + high.longitude) / 2.0, 360.0)
-    });
+    const auto projection = centeredProjection(low, high);
     const double halfWidth = (high.longitude - low.longitude) / 2.0 * projection.metersPerLongitudeDegree;
     const double halfHeight = (high.latitude - low.latitude) / 2.0 * projection.metersPerLatitudeDegree;
     if (high.longitude - low.longitude >= 180.0 || projection.metersPerLongitudeDegree < 1e-6 ||
@@ -329,11 +417,7 @@ std::optional<ImportedMap> GeoJsonReader::read(const QString& path, QString& err
         {
         case Feature::Kind::Building:
         {
-            Building building;
-            building.heightMeters = feature.heightMeters;
-            for (const auto& polygon : feature.shapes)
-                building.footprints.push_back(projectPolygon(polygon, projection));
-            if (!result.project.addBuilding(std::move(building)))
+            if (!result.project.addBuilding(projectBuilding(feature, projection)))
                 ++result.skippedObjects;
             else if (!feature.heightMeters)
                 ++result.unknownBuildingHeights;
@@ -343,13 +427,26 @@ std::optional<ImportedMap> GeoJsonReader::read(const QString& path, QString& err
             for (const auto& line : feature.shapes)
                 result.roads.push_back(projectLine(line.front(), projection));
             break;
+        case Feature::Kind::Waterway:
+            for (const auto& line : feature.shapes)
+                result.waterways.push_back(projectLine(line.front(), projection));
+            break;
         case Feature::Kind::Water:
-            for (const auto& polygon : feature.shapes)
-                result.water.push_back(projectPolygon(polygon, projection));
+        {
+            auto parts = projectPolygonParts(feature, projection);
+            if (!Project::validatePolygonParts(parts, maxVertices))
+            {
+                ++result.skippedObjects;
+                break;
+            }
+            result.water.insert(result.water.end(), std::make_move_iterator(parts.begin()),
+                                std::make_move_iterator(parts.end()));
             break;
         }
+        }
     }
-    if (result.project.buildings().empty() && result.roads.empty() && result.water.empty())
+    if (result.project.buildings().empty() && result.roads.empty() &&
+        result.water.empty() && result.waterways.empty())
         return fail("Не удалось добавить ни одного объекта. Проверьте геометрию GeoJSON.");
     return result;
 }

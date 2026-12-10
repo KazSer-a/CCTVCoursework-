@@ -2,6 +2,7 @@
 #include "../geometry/VisibilityCalculator.h"
 
 #include <algorithm>
+#include <iterator>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -199,6 +200,95 @@ bool validateFootprint(BuildingFootprint& footprint)
     return true;
 }
 
+// Представляет внешнее и внутренние кольца в полумиллиметрах для проверки середин рёбер.
+std::vector<Ring> doubledRings(const BuildingFootprint& footprint)
+{
+    std::vector<Ring> result;
+    result.reserve(1 + footprint.innerRings.size());
+    const auto append = [&](const std::vector<PlanPoint>& points) {
+        auto& ring = result.emplace_back();
+        ring.reserve(points.size());
+        for (const auto point : points)
+        {
+            const auto grid = toGrid(point);
+            ring.push_back({2 * grid.x, 2 * grid.y});
+        }
+    };
+    append(footprint.outerRing);
+    for (const auto& points : footprint.innerRings)
+        append(points);
+    return result;
+}
+
+// Проверяет принадлежность внутренности части за вычетом дворов и границ.
+bool strictlyInsidePart(const std::vector<Ring>& part, GridPoint point)
+{
+    if (!inside(part.front(), point) || touchesRing(point, point, part.front()))
+        return false;
+    return std::none_of(part.begin() + 1, part.end(), [&](const Ring& hole) {
+        return inside(hole, point) || touchesRing(point, point, hole);
+    });
+}
+
+// Обнаруживает пересечение рёбер, общий отрезок или заход границы во внутренность другой части.
+bool edgesEnterPart(const std::vector<Ring>& source, const std::vector<Ring>& other)
+{
+    const auto less = [](GridPoint a, GridPoint b) {
+        return a.x != b.x ? a.x < b.x : a.y < b.y;
+    };
+
+    std::vector<GridPoint> contacts;
+    for (const auto& ring : source)
+    {
+        for (std::size_t i = 0; i < ring.size(); ++i)
+        {
+            const auto a = ring[i];
+            const auto b = ring[(i + 1) % ring.size()];
+            contacts.assign({a, b});
+
+            for (const auto& boundary : other)
+            {
+                for (std::size_t j = 0; j < boundary.size(); ++j)
+                {
+                    const auto c = boundary[j];
+                    const auto d = boundary[(j + 1) % boundary.size()];
+                    const int abC = orientation(a, b, c);
+                    const int abD = orientation(a, b, d);
+
+                    if (abC * abD < 0 && orientation(c, d, a) * orientation(c, d, b) < 0)
+                        return true;
+
+                    if (abC == 0 && abD == 0)
+                    {
+                        const auto [firstStart, firstEnd] = std::minmax(a, b, less);
+                        const auto [otherStart, otherEnd] = std::minmax(c, d, less);
+                        const auto start = std::max(firstStart, otherStart, less);
+                        const auto end = std::min(firstEnd, otherEnd, less);
+                        if (less(start, end))
+                            return true;
+                    }
+
+                    if (abC == 0 && withinBounds(a, b, c))
+                        contacts.push_back(c);
+                    if (abD == 0 && withinBounds(a, b, d))
+                        contacts.push_back(d);
+                }
+            }
+
+            // Изолированное касание допустимо, если соседние участки не заходят внутрь.
+            std::sort(contacts.begin(), contacts.end(), less);
+            for (std::size_t j = 1; j < contacts.size(); ++j)
+            {
+                const auto p = contacts[j - 1];
+                const auto q = contacts[j];
+                if (less(p, q) && strictlyInsidePart(other, {(p.x + q.x) / 2, (p.y + q.y) / 2}))
+                    return true;
+            }
+        }
+    }
+    return false;
+}
+
 // Проверяет число вершин и учитывает остаток лимита.
 bool accountRing(std::size_t vertices, std::size_t& remaining)
 {
@@ -266,6 +356,30 @@ bool roadConflicts(const BuildingFootprint& road, const BuildingFootprint& build
                        [&](PlanPoint point) { return inside(roadRing, toGrid(point)); });
 }
 
+// Проверяет, лежит ли точка крепления на отрезке.
+bool onMountSegment(const PlanSegment& segment, PlanPoint point)
+{
+    const auto fraction = Project::segmentFraction(segment, point);
+    const double x = segment.start.xMeters + (segment.end.xMeters - segment.start.xMeters) * fraction;
+    const double y = segment.start.yMeters + (segment.end.yMeters - segment.start.yMeters) * fraction;
+    return std::hypot(point.xMeters - x, point.yMeters - y) <= 1e-7;
+}
+
+// Проверяет, лежит ли точка крепления на внешнем фасаде или стене двора.
+bool onBuildingFacade(const Building& building, PlanPoint point)
+{
+    const auto onRing = [&](const std::vector<PlanPoint>& ring) {
+        for (std::size_t edge = 0; edge < ring.size(); ++edge)
+            if (onMountSegment({ring[edge], ring[(edge + 1) % ring.size()]}, point))
+                return true;
+        return false;
+    };
+
+    return std::any_of(building.footprints.begin(), building.footprints.end(), [&](const auto& part) {
+        return onRing(part.outerRing) || std::any_of(part.innerRings.begin(), part.innerRings.end(), onRing);
+    });
+}
+
 // Проверяет расположение здания относительно камер, ограждений и дорог.
 bool fitsPlan(const Building& building, const std::vector<CameraPlacement>& cameras,
               const std::vector<Fence>& fences, const std::vector<Road>& roads)
@@ -303,10 +417,46 @@ bool fitsPlan(const Building& building, const std::vector<CameraPlacement>& came
 }
 }
 
+// Проверяет и округляет части многополигона, включая их взаимное положение.
+bool Project::validatePolygonParts(std::vector<BuildingFootprint>& footprints, std::size_t maxVertices)
+{
+    if (footprints.empty())
+        return false;
+
+    std::size_t remaining = maxVertices;
+    for (const auto& part : footprints)
+    {
+        if (!accountRing(part.outerRing.size(), remaining))
+            return false;
+        for (const auto& hole : part.innerRings)
+            if (!accountRing(hole.size(), remaining))
+                return false;
+    }
+
+    for (auto& part : footprints)
+        if (!validateFootprint(part))
+            return false;
+
+    if (footprints.size() == 1)
+        return true;
+
+    std::vector<std::vector<Ring>> parts;
+    parts.reserve(footprints.size());
+    for (const auto& footprint : footprints)
+    {
+        auto rings = doubledRings(footprint);
+        for (const auto& other : parts)
+            if (edgesEnterPart(rings, other) || edgesEnterPart(other, rings))
+                return false;
+        parts.push_back(std::move(rings));
+    }
+    return true;
+}
+
 // Проверяет геометрию здания и его положение на плане.
 std::optional<PlanObjectId> Project::addBuilding(Building building)
 {
-    if (nextId_ == 0 || building.footprints.empty())
+    if (nextId_ == 0)
         return std::nullopt;
 
     if (building.heightMeters &&
@@ -315,34 +465,17 @@ std::optional<PlanObjectId> Project::addBuilding(Building building)
         return std::nullopt;
     }
 
-    std::size_t remaining = maxBuildingVertices;
-
-    for (const auto& part : building.footprints)
-    {
-        if (!accountRing(part.outerRing.size(), remaining))
-            return std::nullopt;
-
-        for (const auto& hole : part.innerRings)
-        {
-            if (!accountRing(hole.size(), remaining))
-                return std::nullopt;
-        }
-    }
-
-    for (auto& part : building.footprints)
-    {
-        if (!validateFootprint(part))
-            return std::nullopt;
-    }
+    if (!validatePolygonParts(building.footprints, maxBuildingVertices))
+        return std::nullopt;
 
     for (const auto& pole : poles_)
         if (!VisibilityCalculator::mountPoint(pole.position, {building}, 0.0))
             return std::nullopt;
 
-    if (!fitsPlan(building, cameras_, fences_, roads_))
+    building.id = nextId_;
+    if (!fitsPlan(building, cameras_, fences_, roads_) || !fitsMountedCameras(building))
         return std::nullopt;
 
-    building.id = nextId_;
     buildings_.push_back(std::move(building));
     return nextId_++;
 }
@@ -391,6 +524,54 @@ std::optional<PlanObjectId> Project::addTarget(ObservationTarget target)
     return nextId_++;
 }
 
+// Проверяет высоту крепления по всем совпадающим фасадам итогового плана.
+bool Project::fitsFacadeHeight(const CameraPose& pose, const Building* proposed) const
+{
+    const auto fitsHeight = [&](const Building& building) {
+        return !building.heightMeters || pose.heightMeters <= *building.heightMeters;
+    };
+
+    bool onFacade = proposed && onBuildingFacade(*proposed, pose.position);
+    if (onFacade && fitsHeight(*proposed))
+        return true;
+
+    for (const auto& building : buildings_)
+    {
+        if ((proposed && building.id == proposed->id) || !onBuildingFacade(building, pose.position))
+            continue;
+        if (fitsHeight(building))
+            return true;
+        onFacade = true;
+    }
+
+    return !onFacade;
+}
+
+// Проверяет высоту камер, затронутых изменением контура или высоты здания.
+bool Project::fitsMountedCameras(const Building& proposed) const
+{
+    const auto previous = std::find_if(buildings_.begin(), buildings_.end(), [&](const Building& building) {
+        return building.id == proposed.id;
+    });
+
+    return std::none_of(cameras_.begin(), cameras_.end(), [&](const CameraPlacement& camera) {
+        if (camera.pose.poleId != 0)
+            return false;
+        const auto point = camera.pose.position;
+        const bool onChangedFacade = onBuildingFacade(proposed, point) ||
+                                     (previous != buildings_.end() && onBuildingFacade(*previous, point));
+        return onChangedFacade && !fitsFacadeHeight(camera.pose, &proposed);
+    });
+}
+
+// Обновляет камеры, закреплённые на изменённой опоре.
+void Project::updatePoleCameraHeights(const MountPole& pole)
+{
+    for (auto& camera : cameras_)
+        if (camera.pose.poleId == pole.id)
+            camera.pose.heightMeters = pole.heightMeters;
+}
+
 // Проверяет параметры и место установки камеры.
 std::optional<PlanObjectId> Project::addCamera(CameraPlacement camera)
 {
@@ -414,9 +595,47 @@ std::optional<PlanObjectId> Project::addCamera(CameraPlacement camera)
         !VisibilityCalculator::mountPoint(pose.position, buildings_, 0.0))
         return std::nullopt;
 
+    if (pose.poleId != 0)
+    {
+        const auto pole = std::find_if(poles_.begin(), poles_.end(), [&](const MountPole& item) {
+            return item.id == pose.poleId;
+        });
+        if (pole == poles_.end() || pole->position.xMeters != pose.position.xMeters ||
+            pole->position.yMeters != pose.position.yMeters || pole->heightMeters != pose.heightMeters)
+            return std::nullopt;
+    }
+    else if (!fitsFacadeHeight(pose))
+    {
+        return std::nullopt;
+    }
+
     camera.id = nextId_;
     cameras_.push_back(std::move(camera));
     return nextId_++;
+}
+
+// Устанавливает новый комплект целиком, сохраняя ручные камеры и историю отмены.
+bool Project::replaceAutomaticCameras(std::vector<CameraPlacement> cameras)
+{
+    const auto automatic = [](const CameraPlacement& camera) { return camera.automatic; };
+    std::vector<CameraPlacement> previous;
+    std::copy_if(cameras_.begin(), cameras_.end(), std::back_inserter(previous), automatic);
+    if (previous.empty() && cameras.empty())
+        return true;
+
+    auto staged = *this;
+    auto& installed = staged.cameras_;
+    installed.erase(std::remove_if(installed.begin(), installed.end(), automatic), installed.end());
+    for (auto& camera : cameras)
+    {
+        camera.automatic = true;
+        if (!staged.addCamera(std::move(camera)))
+            return false;
+    }
+
+    staged.deletions_.push_back({staged.nextId_ - 1, std::move(previous), {}});
+    *this = std::move(staged);
+    return true;
 }
 
 // Проверяет длину отрезка и его расположение относительно зданий.
@@ -543,12 +762,30 @@ bool Project::resizeBuilding(PlanObjectId id, double width, double length, doubl
                 vertex.yMeters = end.yMeters;
         }
 
-        if (!validateFootprint(part) || !fitsPlan(changed, cameras_, fences_, roads_))
+        if (!validateFootprint(part) || !fitsPlan(changed, cameras_, fences_, roads_) || !fitsMountedCameras(changed))
             return false;
 
         for (const auto& pole : poles_)
             if (!VisibilityCalculator::mountPoint(pole.position, {changed}, 0.0))
                 return false;
+        // После изменения размеров запрет смещается вместе с ребром фасада.
+        for (const auto& ban : bans_)
+        {
+            if (ban.facade.buildingId != id)
+                continue;
+            const auto& ring = part.outerRing;
+            const auto a = ring[ban.facade.edge];
+            const auto b = ring[(ban.facade.edge + 1) % ring.size()];
+            const auto at = [&](double fraction) {
+                return PlanPoint{a.xMeters + (b.xMeters - a.xMeters) * fraction,
+                                 a.yMeters + (b.yMeters - a.yMeters) * fraction};
+            };
+            const PlanSegment forbidden{at(ban.from), at(ban.to)};
+            if (std::any_of(cameras_.begin(), cameras_.end(), [&](const CameraPlacement& camera) {
+                    return onMountSegment(forbidden, camera.pose.position);
+                }))
+                return false;
+        }
         rememberEdit(building);
         building = std::move(changed);
         return true;
@@ -591,6 +828,10 @@ bool Project::setHeight(PlanObjectId id, double meters)
     {
         if (building.id == id && meters > 0.0)
         {
+            Building changed = building;
+            changed.heightMeters = meters;
+            if (!fitsMountedCameras(changed))
+                return false;
             rememberEdit(building);
             building.heightMeters = meters;
             return true;
@@ -611,8 +852,14 @@ bool Project::setHeight(PlanObjectId id, double meters)
     {
         if (camera.id == id)
         {
+            auto changed = camera.pose;
+            changed.heightMeters = meters;
+            if (changed.poleId != 0)
+                return meters == camera.pose.heightMeters;
+            if (!fitsFacadeHeight(changed))
+                return false;
             rememberEdit(camera);
-            camera.pose.heightMeters = meters;
+            camera.pose = changed;
             return true;
         }
     }
@@ -636,6 +883,7 @@ bool Project::setHeight(PlanObjectId id, double meters)
         {
             rememberEdit(pole);
             pole.heightMeters = meters;
+            updatePoleCameraHeights(pole);
             return true;
         }
     }
@@ -691,17 +939,49 @@ std::vector<ObservationPoint> Project::sampleLine(const ObservationLine& line)
         line.sampleStepMeters <= 0.0)
         return {};
 
+    // Хранит исходное и желаемое число делений одного сегмента.
+    struct Divisions
+    {
+        std::size_t requested;
+        std::size_t extra;
+    };
+
+    std::vector<Divisions> divisions;
+    divisions.reserve(line.centerline.size() - 1);
+    std::size_t requested = 1;
+    std::uint64_t extra = 0;
+    for (std::size_t i = 1; i < line.centerline.size(); ++i)
+    {
+        const auto a = line.centerline[i - 1];
+        const auto b = line.centerline[i];
+        const double length = std::hypot(b.xMeters - a.xMeters, b.yMeters - a.yMeters);
+        const double base = std::ceil(length / line.sampleStepMeters);
+        if (!std::isfinite(base) || base > maxSamples - requested)
+            return {};
+
+        const auto count = static_cast<std::size_t>(base);
+        const auto half = static_cast<std::size_t>(std::min(
+            double(maxSamples / 2), std::ceil(length / (2 * std::min(1.0, line.sampleStepMeters)))));
+        const auto added = std::max(count, 2 * half) - count;
+        divisions.push_back({count, added});
+        requested += count;
+        extra += added;
+    }
+
+    std::size_t budget = static_cast<std::size_t>(std::min<std::uint64_t>(maxSamples - requested, extra));
     std::vector<ObservationPoint> points{{line.centerline.front(), line.heightMeters}};
+    points.reserve(requested + budget);
     for (std::size_t i = 1; i < line.centerline.size(); ++i)
     {
         const PlanSegment segment{line.centerline[i - 1], line.centerline[i]};
-        const double length = std::hypot(segment.end.xMeters - segment.start.xMeters,
-                                         segment.end.yMeters - segment.start.yMeters);
-        const double divisions = std::ceil(length / line.sampleStepMeters);
-        if (!std::isfinite(divisions) || divisions > maxSamples - points.size())
-            return {};
+        const auto part = divisions[i - 1];
 
-        const auto count = static_cast<std::size_t>(divisions);
+        // Распределяет остаток пропорционально желаемому уплотнению.
+        const auto extraCount = extra == 0 ? 0u :
+            static_cast<std::size_t>(std::uint64_t(budget) * part.extra / extra);
+        const auto count = part.requested + extraCount;
+        budget -= extraCount;
+        extra -= part.extra;
         for (std::size_t j = 1; j <= count; ++j)
         {
             const auto point = j == count ? segment.end
@@ -794,8 +1074,16 @@ std::optional<FacadeEdge> Project::facadeAt(PlanPoint point, double tolerance,
 // Проверяет границы запрета и сохраняет его на выбранном ребре.
 std::optional<PlanObjectId> Project::addFacadeBan(FacadeBan ban)
 {
-    if (nextId_ == 0 || !(0 <= ban.from && ban.from < ban.to && ban.to <= 1) ||
-        !facadeSegment(ban.facade))
+    if (nextId_ == 0 || !(0 <= ban.from && ban.from < ban.to && ban.to <= 1))
+        return std::nullopt;
+
+    const auto segment = bannedSegment(ban);
+    if (!segment)
+        return std::nullopt;
+
+    if (std::any_of(cameras_.begin(), cameras_.end(), [&](const CameraPlacement& camera) {
+            return onMountSegment(*segment, camera.pose.position);
+        }))
         return std::nullopt;
 
     ban.id = nextId_;
@@ -845,7 +1133,19 @@ bool Project::deleteObject(PlanObjectId id)
                 if (ban.facade.buildingId == id)
                     action.bans.push_back(ban);
 
+        if constexpr (std::is_same_v<std::decay_t<decltype(*found)>, MountPole>)
+        {
+            const auto attached = [id](const CameraPlacement& camera) { return camera.pose.poleId == id; };
+            std::copy_if(cameras_.begin(), cameras_.end(),
+                         std::back_inserter(action.attachedCameras), attached);
+        }
+
         deletions_.push_back(std::move(action));
+        if constexpr (std::is_same_v<std::decay_t<decltype(*found)>, MountPole>)
+            cameras_.erase(std::remove_if(cameras_.begin(), cameras_.end(),
+                                          [id](const CameraPlacement& camera) {
+                                              return camera.pose.poleId == id;
+                                          }), cameras_.end());
         collection.erase(found);
         if constexpr (std::is_same_v<std::decay_t<decltype(*found)>, Building>)
             bans_.erase(std::remove_if(bans_.begin(), bans_.end(),
@@ -896,9 +1196,23 @@ bool Project::undoLastAction()
         else if constexpr (std::is_same_v<Object, Fence>)
             restoreObject(fences_, std::move(object), action.replacesExisting);
         else if constexpr (std::is_same_v<Object, MountPole>)
+        {
+            if (action.replacesExisting)
+                updatePoleCameraHeights(object);
             restoreObject(poles_, std::move(object), action.replacesExisting);
+            for (auto& camera : action.attachedCameras)
+                restoreObject(cameras_, std::move(camera));
+        }
         else if constexpr (std::is_same_v<Object, Road>)
             restoreObject(roads_, std::move(object), action.replacesExisting);
+        else if constexpr (std::is_same_v<Object, std::vector<CameraPlacement>>)
+        {
+            cameras_.erase(std::remove_if(cameras_.begin(), cameras_.end(),
+                                          [](const CameraPlacement& camera) { return camera.automatic; }),
+                           cameras_.end());
+            for (auto& camera : object)
+                restoreObject(cameras_, std::move(camera));
+        }
         else
             restoreObject(bans_, std::move(object), action.replacesExisting);
     }, action.object);
@@ -927,17 +1241,9 @@ double Project::segmentFraction(const PlanSegment& segment, PlanPoint point)
 // Проверяет совпадение точки крепления с запрещённым отрезком.
 bool Project::isMountForbidden(PlanPoint point) const
 {
-    constexpr double toleranceMeters = 1e-7;
     for (const auto& ban : bans_)
-    {
-        const auto segment = bannedSegment(ban);
-        if (!segment)
-            continue;
-        const auto nearest = interpolate(*segment, segmentFraction(*segment, point));
-        if (std::hypot(point.xMeters - nearest.xMeters, point.yMeters - nearest.yMeters)
-            <= toleranceMeters)
+        if (const auto segment = bannedSegment(ban); segment && onMountSegment(*segment, point))
             return true;
-    }
     return false;
 }
 
@@ -1043,8 +1349,11 @@ std::optional<CameraPose> Project::snapCameraMount(PlanPoint point, double heigh
             best = distance;
             result.position = pole.position;
             result.heightMeters = pole.heightMeters;
+            result.poleId = pole.id;
         }
     }
+    if (result.poleId == 0 && !fitsFacadeHeight(result))
+        return std::nullopt;
     return result;
 }
 

@@ -25,6 +25,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include <QJsonArray>
@@ -76,11 +78,38 @@ QPainterPath footprintPath(const BuildingFootprint& part)
     return path;
 }
 
+// Проверяет пересечение диапазонов по обеим координатам.
+bool overlaps(const QRectF& first, const QRectF& second)
+{
+    return first.left() <= second.right() && first.right() >= second.left() &&
+           first.top() <= second.bottom() && first.bottom() >= second.top();
+}
+
+// Возвращает границы внешнего контура в координатах сцены.
+QRectF ringBounds(const std::vector<PlanPoint>& ring)
+{
+    auto low = toScenePoint(ring.front());
+    auto high = low;
+    for (const auto& point : ring)
+    {
+        const auto scenePoint = toScenePoint(point);
+        low.setX(std::min(low.x(), scenePoint.x()));
+        low.setY(std::min(low.y(), scenePoint.y()));
+        high.setX(std::max(high.x(), scenePoint.x()));
+        high.setY(std::max(high.y(), scenePoint.y()));
+    }
+    return {low, high};
+}
+
 // Строит видимую область на плоскости заданной высоты.
 QPainterPath coveragePath(const CameraPlacement& camera, const Project& project, double z)
 {
-    const double width = camera.model.horizontalFovDegrees;
-    const double start = camera.pose.azimuthDegrees - width / 2.0;
+    const double width = VisibilityCalculator::sliceAzimuthWidth(camera);
+    const double start = std::remainder(camera.pose.azimuthDegrees, 360.0) - width / 2.0;
+    const QPointF center = toScenePoint(camera.pose.position);
+    const double range = camera.model.rangeMeters + 1e-6;
+    const QPointF radius(range, range);
+    const QRectF reach(center - radius, center + radius);
     std::vector<double> angles{0.0, width};
 
     for (double angle = 1.0; angle < width; angle += 1.0)
@@ -99,12 +128,16 @@ QPainterPath coveragePath(const CameraPlacement& camera, const Project& project,
             angles.push_back(angle);
     };
 
-    QPainterPath solid;
-
+    std::vector<Building> nearbyBuildings;
     for (const auto& building : project.buildings())
     {
+        Building nearby{building.id, {}, building.heightMeters};
         for (const auto& part : building.footprints)
         {
+            if (part.outerRing.empty() || !overlaps(reach, ringBounds(part.outerRing)))
+                continue;
+
+            nearby.footprints.push_back(part);
             for (const auto& point : part.outerRing)
                 addVertex(point);
 
@@ -114,51 +147,71 @@ QPainterPath coveragePath(const CameraPlacement& camera, const Project& project,
                     addVertex(point);
             }
 
-            if (!building.heightMeters || z <= *building.heightMeters)
-                solid = solid.united(footprintPath(part));
         }
+        if (!nearby.footprints.empty())
+            nearbyBuildings.push_back(std::move(nearby));
     }
 
+    std::vector<Fence> nearbyFences;
     for (const auto& fence : project.fences())
     {
+        const QRectF bounds(toScenePoint(fence.segment.start), toScenePoint(fence.segment.end));
+        if (!overlaps(reach, bounds.normalized()))
+            continue;
+
+        nearbyFences.push_back(fence);
         addVertex(fence.segment.start);
         addVertex(fence.segment.end);
     }
 
     std::sort(angles.begin(), angles.end());
-    const QPointF center = toScenePoint(camera.pose.position);
 
     // Возвращает точку сцены по направлению и дальности.
     const auto screenPoint = [&](double angle, double radius) {
-        return center + QPointF(std::sin(angle * radiansPerDegree) * radius,
-                                -std::cos(angle * radiansPerDegree) * radius);
+        // Начало и конец полного оборота должны давать один и тот же луч.
+        const double radians = std::fmod(angle + 720.0, 360.0) * radiansPerDegree;
+        return center + QPointF(std::sin(radians) * radius, -std::cos(radians) * radius);
     };
 
     // Вычисляет интервалы видимости для заданного направления.
     const auto spans = [&](double angle) {
         return VisibilityCalculator::visibleRay(
-            camera, angle, z, project.buildings(), project.fences());
+            camera, angle, z, nearbyBuildings, nearbyFences);
     };
 
     QPainterPath path;
     path.setFillRule(Qt::WindingFill);
 
-    for (std::size_t i = 1; i < angles.size(); ++i)
-    {
-        const double a = start + angles[i - 1];
-        const double b = start + angles[i];
-
-        if (b - a < 1e-8)
-            continue;
-
-        const double inset = (b - a) * 1e-6;
-        auto left = spans(a + inset);
-        auto right = spans(b - inset);
-
-        if (left.size() != right.size())
+    // Дробит угловой интервал возле границ тени, пока соседние лучи можно соединить.
+    std::size_t remainingRefinements = 32768;
+    const auto drawInterval = [&](const auto& draw, double a, double b,
+                                  const std::vector<VisibilityCalculator::Span>& left,
+                                  const std::vector<VisibilityCalculator::Span>& right,
+                                  int depth) -> void {
+        const double middleAngle = (a + b) / 2.0;
+        const auto middle = spans(middleAngle);
+        bool consistent = left.size() == middle.size() && middle.size() == right.size();
+        // Ограничивает погрешность линейной интерполяции границ примерно одним сантиметром.
+        constexpr double toleranceMeters = 0.01;
+        const double chordFactor = std::cos((b - a) * radiansPerDegree / 2.0);
+        for (std::size_t j = 0; consistent && j < middle.size(); ++j)
         {
-            left = spans((a + b) / 2.0);
-            right = left;
+            consistent = std::abs(middle[j].nearMeters - (left[j].nearMeters + right[j].nearMeters) / 2.0)
+                             <= toleranceMeters &&
+                         std::abs(middle[j].farMeters - (left[j].farMeters + right[j].farMeters) / 2.0)
+                             <= toleranceMeters &&
+                         middle[j].farMeters * (1.0 - chordFactor) <= 0.001;
+        }
+
+        if (!consistent)
+        {
+            if (depth > 0 && remainingRefinements != 0)
+            {
+                --remainingRefinements;
+                draw(draw, a, middleAngle, left, middle, depth - 1);
+                draw(draw, middleAngle, b, middle, right, depth - 1);
+            }
+            return;
         }
 
         for (std::size_t j = 0; j < left.size(); ++j)
@@ -169,9 +222,21 @@ QPainterPath coveragePath(const CameraPlacement& camera, const Project& project,
             path.lineTo(screenPoint(b, right[j].nearMeters));
             path.closeSubpath();
         }
+    };
+
+    for (std::size_t i = 1; i < angles.size(); ++i)
+    {
+        const double a = start + angles[i - 1];
+        const double b = start + angles[i];
+        if (b - a < 1e-8)
+            continue;
+
+        const double inset = (b - a) * 1e-6;
+        drawInterval(drawInterval, a, b, spans(a + inset), spans(b - inset), 8);
     }
 
-    return path.subtracted(solid);
+    // Интервалы лучей уже учитывают препятствия на высоте среза.
+    return path;
 }
 }
 
@@ -183,6 +248,7 @@ PlanView::PlanView(QWidget* parent)
     viewport()->setMouseTracking(true);
     setSceneRect(-100000.0, -100000.0, 200000.0, 200000.0);
     setTransformationAnchor(QGraphicsView::NoAnchor);
+    setCacheMode(QGraphicsView::CacheBackground);
     setBackgroundBrush(QColor(248, 249, 250));
     setRenderHint(QPainter::Antialiasing);
 
@@ -200,18 +266,36 @@ PlanView::PlanView(QWidget* parent)
 // Подготавливает фон карты и центрирует окно по границам области.
 void PlanView::showImportedMap(const ImportedMap& map)
 {
-    mapRoads_ = QPainterPath();
-    for (const auto& line : map.roads)
+    // Преобразует линейные объекты подложки в пути с границами для отрисовки.
+    const auto buildLinePaths = [](const auto& lines, std::vector<MapPath>& paths) {
+        paths.clear();
+        paths.reserve(lines.size());
+        for (const auto& line : lines)
+        {
+            if (line.size() < 2)
+                continue;
+
+            QPainterPath path(toScenePoint(line.front()));
+            for (std::size_t i = 1; i < line.size(); ++i)
+                path.lineTo(toScenePoint(line[i]));
+
+            const QRectF bounds = path.boundingRect().adjusted(-0.001, -0.001, 0.001, 0.001);
+            paths.push_back({std::move(path), bounds});
+        }
+    };
+    buildLinePaths(map.roads, mapRoads_);
+    buildLinePaths(map.waterways, mapWaterways_);
+
+    mapWater_.clear();
+    mapWater_.reserve(map.water.size());
+    for (const auto& part : map.water)
     {
-        mapRoads_.moveTo(toScenePoint(line.front()));
-        for (std::size_t i = 1; i < line.size(); ++i)
-            mapRoads_.lineTo(toScenePoint(line[i]));
+        auto path = footprintPath(part);
+        const QRectF bounds = path.boundingRect();
+        mapWater_.push_back({std::move(path), bounds});
     }
 
-    mapWater_ = QPainterPath();
-    for (const auto& part : map.water)
-        mapWater_.addPath(footprintPath(part));
-
+    resetCachedContent();
     const QRectF bounds = QRectF(toScenePoint(map.bounds.start),
                                  toScenePoint(map.bounds.end)).normalized();
     const double width = std::max(bounds.width(), 20.0);
@@ -260,23 +344,65 @@ void PlanView::drawBackground(QPainter* painter, const QRectF& rect)
     painter->setRenderHint(QPainter::Antialiasing, true);
     painter->setPen(Qt::NoPen);
     painter->setBrush(QColor(196, 224, 239));
-    painter->drawPath(mapWater_);
+    const auto drawVisible = [&](const std::vector<MapPath>& paths, const QRectF& area) {
+        for (const auto& entry : paths)
+            if (area.intersects(entry.bounds))
+                painter->drawPath(entry.path);
+    };
+
+    drawVisible(mapWater_, rect);
 
     QPen roads(QColor(161, 167, 176));
     roads.setCosmetic(true);
     roads.setWidthF(1.6);
     painter->setPen(roads);
     painter->setBrush(Qt::NoBrush);
-    painter->drawPath(mapRoads_);
+    const double margin = 2.0 / pixelsPerMeter;
+    const auto visibleLines = rect.adjusted(-margin, -margin, margin, margin);
+    drawVisible(mapRoads_, visibleLines);
+    QPen waterways(QColor(115, 170, 206));
+    waterways.setCosmetic(true);
+    waterways.setWidthF(1.6);
+    painter->setPen(waterways);
+    drawVisible(mapWaterways_, visibleLines);
     painter->restore();
 }
 
-// Отображает части здания и выделяет выбранный контур.
-void PlanView::drawBuilding(const Building& building, bool selected)
+// Сохраняет варианты обводки и способ их установки для объекта плана.
+template <typename Item>
+void PlanView::trackSelection(PlanObjectId id, Item* item, const QPen& highlighted)
 {
-    QPen pen(selected ? QColor(30, 100, 210) : QColor(64, 72, 82));
+    const auto normal = item->pen();
+    selectionStyles_[id].push_back([item, normal, highlighted](bool selected) {
+        item->setPen(selected ? highlighted : normal);
+    });
+}
+
+// Обновляет обводки прежнего и нового выделения.
+void PlanView::highlightSelection(PlanObjectId id)
+{
+    if (id == highlightedId_)
+        return;
+
+    const auto apply = [&](PlanObjectId objectId, bool selected) {
+        const auto found = selectionStyles_.find(objectId);
+        if (found != selectionStyles_.end())
+            for (const auto& setStyle : found->second)
+                setStyle(selected);
+    };
+    apply(highlightedId_, false);
+    highlightedId_ = id;
+    apply(highlightedId_, true);
+}
+
+// Отображает части здания на плане.
+void PlanView::drawBuilding(const Building& building)
+{
+    QPen pen(QColor(64, 72, 82));
     pen.setCosmetic(true);
-    pen.setWidth(selected ? 2 : 1);
+    auto highlighted = pen;
+    highlighted.setColor(QColor(30, 100, 210));
+    highlighted.setWidth(2);
 
     const QString tooltip = building.heightMeters
                                 ? tr("Высота %1 м").arg(QLocale().toString(*building.heightMeters, 'f', 2))
@@ -289,21 +415,41 @@ void PlanView::drawBuilding(const Building& building, bool selected)
 
         item->setData(objectIdRole, QVariant::fromValue<qulonglong>(building.id));
         item->setToolTip(tooltip);
+        trackSelection(building.id, item, highlighted);
     }
 }
 
-// Отображает цветной маркер цели.
-void PlanView::drawObservationPoint(const PlanPoint& position, bool covered, PlanObjectId id)
+// Отображает покрытие цели и поясняет, соответствует ли её высота срезу.
+void PlanView::drawObservationPoint(const ObservationPoint& point, bool covered, PlanObjectId id,
+                                    std::optional<double> sliceHeight)
 {
-    const QColor color = covered ? QColor(32, 147, 80) : QColor(196, 45, 50);
+    const QPointF position = toScenePoint(point.position);
+    const bool otherHeight = sliceHeight && std::abs(point.heightMeters - *sliceHeight) > 1e-6;
+    const bool outsideOutline = covered && sliceHeight && !otherHeight &&
+                                (!selectedCoverage_ ||
+                                 (position != selectedCameraPosition_ &&
+                                  !selectedCoverage_->path().contains(position)));
 
-    auto* marker = scene()->addEllipse(
-        -4, -4, 8, 8, QPen(Qt::NoPen), QBrush(color));
+    QColor color = covered ? QColor(32, 147, 80) : QColor(196, 45, 50);
+    if (otherHeight || outsideOutline)
+        color = QColor(107, 116, 128);
 
+    auto* marker = scene()->addEllipse(-4, -4, 8, 8, QPen(Qt::NoPen), QBrush(color));
     marker->setFlag(QGraphicsItem::ItemIgnoresTransformations);
-    marker->setPos(toScenePoint(position));
+    marker->setPos(position);
     marker->setZValue(1.0);
     marker->setData(objectIdRole, QVariant::fromValue<qulonglong>(id));
+
+    QString tooltip = tr("Цель №%1. Высота точки: %2 м. %3")
+                          .arg(static_cast<qulonglong>(id))
+                          .arg(QLocale().toString(point.heightMeters, 'f', 2))
+                          .arg(covered ? tr("Видна на своей высоте.") : tr("На своей высоте не видна."));
+    if (otherHeight)
+        tooltip += tr(" Высота среза: %1 м.").arg(QLocale().toString(*sliceHeight, 'f', 2));
+    else if (outsideOutline)
+        tooltip += tr(" Точка за границей нарисованного сектора.");
+    marker->setToolTip(tooltip);
+    trackSelection(id, marker, QPen(QColor(30, 100, 210), 2));
 }
 
 // Отображает камеру и покрытие выбранной камеры.
@@ -312,11 +458,12 @@ void PlanView::drawCamera(const CameraPlacement& camera, bool selected,
 {
     if (selected)
     {
-        auto* coverage = scene()->addPath(
+        selectedCameraPosition_ = toScenePoint(camera.pose.position);
+        selectedCoverage_ = scene()->addPath(
             coveragePath(camera, project, z), QPen(Qt::NoPen),
             QBrush(QColor(38, 112, 210, 70)));
 
-        coverage->setZValue(0.5);
+        selectedCoverage_->setZValue(0.5);
     }
 
     QPainterPath symbol;
@@ -373,21 +520,26 @@ void PlanView::drawFence(const Fence& fence)
     item->setToolTip(tr("Высота %1 м").arg(QLocale().toString(fence.heightMeters, 'f', 2)));
 }
 
-// Возвращает идентификатор верхнего объекта возле точки.
-PlanObjectId PlanView::objectAt(PlanPoint point) const
+// Перебирает уникальные объекты возле точки, начиная с верхнего.
+PlanObjectId PlanView::objectAt(PlanPoint point, PlanObjectId after) const
 {
     const QPoint at = mapFromScene(toScenePoint(point));
     const QRect area(at - QPoint(3, 3), QSize(7, 7));
-
+    std::unordered_set<PlanObjectId> visited;
+    PlanObjectId first = 0;
+    bool selectNext = false;
     for (const auto* item : items(area))
     {
         const auto id = item->data(objectIdRole).toULongLong();
-
-        if (id != 0)
+        if (id == 0 || !visited.insert(id).second)
+            continue;
+        if (first == 0)
+            first = id;
+        if (selectNext || after == 0)
             return id;
+        selectNext = id == after;
     }
-
-    return 0;
+    return first;
 }
 
 // Показывает размеры рядом с текущей точкой построения.
@@ -480,7 +632,10 @@ void PlanView::clearPlan()
     roadPreview_ = nullptr;
     fencePreview_ = nullptr;
     cameraPreview_ = nullptr;
+    selectedCoverage_ = nullptr;
     buildingPreview_ = nullptr;
+    selectionStyles_.clear();
+    highlightedId_ = 0;
     scene()->clear();
 }
 
@@ -583,7 +738,6 @@ void PlanView::mouseMoveEvent(QMouseEvent* event)
         horizontalScrollBar()->setValue(horizontalScrollBar()->value() - delta.x());
         verticalScrollBar()->setValue(verticalScrollBar()->value() - delta.y());
 
-        emit cursorMoved(toPlanPoint(mapToScene(point)));
         event->accept();
         return;
     }
@@ -599,6 +753,7 @@ void PlanView::mouseReleaseEvent(QMouseEvent* event)
     {
         panning_ = false;
         viewport()->unsetCursor();
+        emit cursorMoved(toPlanPoint(mapToScene(event->position().toPoint())));
         event->accept();
         return;
     }
@@ -623,10 +778,10 @@ void PlanView::mouseReleaseEvent(QMouseEvent* event)
 
 // Отображает линию наблюдения либо красный запрет на фасаде.
 void PlanView::drawSegment(const PlanSegment& segment, PlanObjectId id,
-                           bool forbidden, bool selected)
+                           bool forbidden)
 {
     QPen pen(forbidden ? QColor(195, 55, 65) : QColor(35, 110, 165));
-    pen.setWidth(selected ? 4 : 2);
+    pen.setWidth(2);
     pen.setCosmetic(true);
     if (forbidden)
         pen.setStyle(Qt::DashLine);
@@ -635,18 +790,21 @@ void PlanView::drawSegment(const PlanSegment& segment, PlanObjectId id,
         QLineF(toScenePoint(segment.start), toScenePoint(segment.end)), pen);
     item->setZValue(1.3);
     item->setData(objectIdRole, QVariant::fromValue<qulonglong>(id));
+    pen.setWidth(4);
+    trackSelection(id, item, pen);
 }
 
 // Помечает опору на плане и показывает высоту крепления.
-void PlanView::drawPole(const MountPole& pole, bool selected)
+void PlanView::drawPole(const MountPole& pole)
 {
-    const QColor color = selected ? QColor(30, 100, 210) : QColor(121, 73, 153);
+    const QColor color(121, 73, 153);
     auto* item = scene()->addRect(-5, -5, 10, 10, QPen(color, 2), QBrush(Qt::white));
     item->setFlag(QGraphicsItem::ItemIgnoresTransformations);
     item->setPos(toScenePoint(pole.position));
     item->setZValue(1.5);
     item->setData(objectIdRole, QVariant::fromValue<qulonglong>(pole.id));
     item->setToolTip(tr("Высота крепления %1 м").arg(pole.heightMeters));
+    trackSelection(pole.id, item, QPen(QColor(30, 100, 210), 2));
 }
 
 // Переводит допуск в восемь экранных пикселей в метры плана.
@@ -657,20 +815,22 @@ double PlanView::facadePickTolerance() const
 
 
 // Отображает полосу дороги в реальном масштабе.
-void PlanView::drawRoad(const Road& road, bool selected)
+void PlanView::drawRoad(const Road& road)
 {
     const auto part = Project::roadFootprint(road);
     if (!part)
         return;
 
-    QPen outline(selected ? QColor(30, 100, 210) : QColor(103, 112, 122));
+    QPen outline(QColor(103, 112, 122));
     outline.setCosmetic(true);
-    outline.setWidth(selected ? 2 : 1);
     auto* item = scene()->addPath(footprintPath(*part), outline,
                                   QBrush(QColor(189, 195, 201)));
     item->setZValue(-1.0);
     item->setData(objectIdRole, QVariant::fromValue<qulonglong>(road.id));
     item->setToolTip(tr("Ширина %1 м").arg(road.widthMeters));
+    outline.setColor(QColor(30, 100, 210));
+    outline.setWidth(2);
+    trackSelection(road.id, item, outline);
 }
 
 // Показывает полосу и отмечает конфликт красным цветом.
@@ -740,7 +900,7 @@ QByteArray PlanView::satelliteMapHtml(const Project& project, double heightMeter
     {
         QJsonArray rings;
         const auto area = coveragePath(camera, project, heightMeters);
-        for (const auto& polygon : area.toFillPolygons())
+        for (const auto& polygon : area.toSubpathPolygons())
         {
             if (polygon.size() < 3)
                 continue;
@@ -802,7 +962,7 @@ if (typeof L === 'undefined') {
     summary.textContent = 'Камер: ' + data.cameras.length
         + ' · Высота среза: ' + data.slice + ' м';
 
-    const map = L.map('map').setView(data.center, 17);
+    const map = L.map('map', { preferCanvas: true }).setView(data.center, 17);
     L.tileLayer('https://services.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', {
         maxNativeZoom: 19,
         maxZoom: 21,
@@ -819,9 +979,9 @@ if (typeof L === 'undefined') {
         if (camera.rings.length) {
             L.polygon(camera.rings, {
                 color: '#38bdf8',
-                weight: 2,
+                stroke: false,
                 fillOpacity: 0.28,
-                fillRule: 'evenodd'
+                fillRule: 'nonzero'
             }).addTo(zones);
         }
 

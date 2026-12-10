@@ -30,6 +30,7 @@ struct CameraPose
 
     // Положительный наклон направлен вниз.
     double tiltDegrees = 0.0;
+    PlanObjectId poleId = 0;
 };
 
 // Установленная камера с параметрами модели.
@@ -38,6 +39,7 @@ struct CameraPlacement
     CameraModel model;
     CameraPose pose;
     PlanObjectId id = 0;
+    bool automatic = false;
 };
 
 // Контрольная точка для проверки покрытия.
@@ -56,6 +58,7 @@ enum class OptimizationStatus
     Feasible,
     Infeasible,
     TimedOut,
+    SampleLimitReached,
     Cancelled,
     CostOverflow
 };
@@ -67,5 +70,6 @@ struct OptimizationResult
     std::vector<CameraPlacement> placements;
 
     std::uint64_t totalPriceKopecks = 0;
+    // Для найденного комплекта содержит точки, недоступные среди рассмотренных установок.
     std::vector<CoverageSample> uncoveredSamples;
 };

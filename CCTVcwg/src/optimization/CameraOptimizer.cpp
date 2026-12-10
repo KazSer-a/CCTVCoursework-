@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <limits>
 #include <numeric>
+#include <queue>
 #include <utility>
 
 namespace
@@ -11,10 +12,37 @@ using Mask = std::vector<std::uint64_t>;
 using Clock = std::chrono::steady_clock;
 constexpr auto maxCost = std::numeric_limits<std::uint64_t>::max();
 
+// Хранит сумму цен без потери старших разрядов до формирования результата.
+struct Sum
+{
+    std::uint64_t low = 0;
+    std::uint64_t high = 0;
+
+    // Возвращает сумму с учётом переноса между разрядами.
+    Sum plus(std::uint64_t amount) const
+    {
+        const auto next = low + amount;
+        return {next, high + (next < low)};
+    }
+
+    // Вычитает цену камеры, которая уже учтена в сумме.
+    void subtract(std::uint64_t amount)
+    {
+        high -= low < amount;
+        low -= amount;
+    }
+
+    // Сравнивает суммы сначала по старшим разрядам.
+    bool operator<(Sum other) const
+    {
+        return high == other.high ? low < other.low : high < other.high;
+    }
+};
+
 // Хранит лучший комплект и различает отсутствие решения и нулевую цену.
 struct Best
 {
-    std::uint64_t cost = 0;
+    Sum cost;
     bool found = false;
     std::vector<std::size_t> indices;
 };
@@ -23,7 +51,7 @@ struct Best
 struct Frame
 {
     Mask missing;
-    std::uint64_t cost;
+    Sum cost;
     std::size_t sample;
     std::size_t next = 0;
 };
@@ -74,9 +102,10 @@ bool emptyMask(const Mask& missing)
 }
 
 // Записывает новый минимум при полном покрытии.
-void improve(Best& best, std::uint64_t cost, const std::vector<std::size_t>& indices)
+void improve(Best& best, Sum cost, const std::vector<std::size_t>& indices)
 {
-    if (!best.found || cost < best.cost)
+    if (!best.found || indices.size() < best.indices.size() ||
+        (indices.size() == best.indices.size() && cost < best.cost))
         best = {cost, true, indices};
 }
 
@@ -85,17 +114,17 @@ void firstCover(const CandidateResult& input, Mask missing, Best& best,
                 Clock::time_point deadline, const std::atomic_bool* cancelled)
 {
     std::vector<std::size_t> selected;
-    std::uint64_t cost = 0;
+    Sum cost;
     for (std::size_t i = 0; i < input.candidates.size(); ++i)
     {
         if (isCancelled(cancelled) || Clock::now() >= deadline)
             return;
         const auto& candidate = input.candidates[i];
         const auto price = candidate.placement.model.priceKopecks;
-        if (price > maxCost - cost || gain(missing, candidate.coverage) == 0)
+        if (gain(missing, candidate.coverage) == 0)
             continue;
 
-        cost += price;
+        cost = cost.plus(price);
         selected.push_back(i);
         removeCovered(missing, candidate.coverage);
         if (emptyMask(missing))
@@ -106,44 +135,113 @@ void firstCover(const CandidateResult& input, Mask missing, Best& best,
     }
 }
 
-// Уменьшает начальную цену, выбирая камеру по цене новой точки покрытия.
+// Перечисляет индексы ненулевых битов в маске покрытия.
+template<class Visit>
+void forEachSample(const Mask& coverage, Visit visit)
+{
+    for (std::size_t word = 0; word < coverage.size(); ++word)
+    {
+        auto bits = coverage[word];
+        for (std::size_t bit = 0; bits != 0; ++bit, bits >>= 1)
+            if (bits & 1)
+                visit(word * 64 + bit);
+    }
+}
+
+// Убирает камеры, покрытие которых уже обеспечено оставшимся комплектом.
+void removeRedundant(const CandidateResult& input, Best& best)
+{
+    if (!best.found)
+        return;
+
+    std::vector<std::size_t> counts(input.samples.size());
+    for (const auto index : best.indices)
+        forEachSample(input.candidates[index].coverage, [&](auto sample) { ++counts[sample]; });
+
+    const auto price = [&](auto index) { return input.candidates[index].placement.model.priceKopecks; };
+    std::stable_sort(best.indices.begin(), best.indices.end(),
+                     [&](auto a, auto b) { return price(a) > price(b); });
+    const auto redundant = [&](auto index) {
+        const auto& coverage = input.candidates[index].coverage;
+        bool needed = false;
+        forEachSample(coverage, [&](auto sample) { needed |= counts[sample] == 1; });
+        if (needed)
+            return false;
+
+        forEachSample(coverage, [&](auto sample) { --counts[sample]; });
+        best.cost.subtract(price(index));
+        return true;
+    };
+    best.indices.erase(std::remove_if(best.indices.begin(), best.indices.end(), redundant),
+                       best.indices.end());
+}
+
+// Описывает верхнюю оценку числа новых точек, видимых установке.
+struct Choice
+{
+    std::size_t index;
+    std::size_t added;
+    std::uint64_t price;
+
+    // Сначала отдаёт предпочтение большему охвату, затем меньшей цене.
+    bool operator<(const Choice& other) const
+    {
+        if (added != other.added)
+            return added < other.added;
+        if (price != other.price)
+            return price > other.price;
+        return index > other.index;
+    }
+};
+
+// Выбирает камеры по наибольшему приросту покрытия, обновляя оценки по мере необходимости.
 void greedyCover(const CandidateResult& input, Mask missing, Best& best,
                  Clock::time_point deadline, const std::atomic_bool* cancelled)
 {
-    std::vector<std::size_t> selected;
-    std::uint64_t cost = 0;
-    while (!emptyMask(missing))
+    std::vector<Choice> choices;
+    choices.reserve(input.candidates.size());
+    for (std::size_t i = 0; i < input.candidates.size(); ++i)
     {
-        std::size_t choice = input.candidates.size();
-        long double ratio = std::numeric_limits<long double>::infinity();
-        for (std::size_t i = 0; i < input.candidates.size(); ++i)
-        {
-            if (isCancelled(cancelled) || Clock::now() >= deadline)
-                return;
-            const auto& candidate = input.candidates[i];
-            const auto price = candidate.placement.model.priceKopecks;
-            if (price > maxCost - cost || (best.found && price >= best.cost - cost))
-                continue;
-            const auto added = gain(missing, candidate.coverage);
-            if (added == 0)
-                continue;
-            const long double score = static_cast<long double>(price) / added;
-            if (score < ratio)
-            {
-                ratio = score;
-                choice = i;
-            }
+        if (isCancelled(cancelled) || Clock::now() >= deadline)
+            return;
+        const auto& candidate = input.candidates[i];
+        const auto added = gain(missing, candidate.coverage);
+        if (added != 0)
+            choices.push_back({i, added, candidate.placement.model.priceKopecks});
+    }
 
-        }
-        if (choice == input.candidates.size())
+    std::priority_queue<Choice> queue(std::less<Choice>{}, std::move(choices));
+    std::vector<std::size_t> selected;
+    Sum cost;
+    while (!queue.empty())
+    {
+        if (isCancelled(cancelled) || Clock::now() >= deadline)
             return;
 
-        const auto& candidate = input.candidates[choice];
-        cost += candidate.placement.model.priceKopecks;
-        selected.push_back(choice);
-        removeCovered(missing, candidate.coverage);
+        auto choice = queue.top();
+        queue.pop();
+        const auto& coverage = input.candidates[choice.index].coverage;
+        const auto added = gain(missing, coverage);
+        if (added == 0)
+            continue;
+        if (added != choice.added)
+        {
+            choice.added = added;
+            queue.push(choice);
+            continue;
+        }
+
+        selected.push_back(choice.index);
+        cost = cost.plus(choice.price);
+        removeCovered(missing, coverage);
+        if (emptyMask(missing))
+        {
+            Best greedy{cost, true, std::move(selected)};
+            removeRedundant(input, greedy);
+            improve(best, greedy.cost, greedy.indices);
+            return;
+        }
     }
-    improve(best, cost, selected);
 }
 
 // Индексирует установки по точкам. Ограничивает объём списков точного поиска.
@@ -184,19 +282,33 @@ std::size_t nextSample(const Mask& missing, const std::vector<std::size_t>& orde
     return order.size();
 }
 
-// Перебирает покрытия с отсечением ветвей, которые не могут улучшить цену.
+// Перебирает покрытия с отсечением ветвей, которые не могут сократить комплект или уменьшить цену при равном числе камер.
 bool exactCover(const CandidateResult& input, const Mask& required, Best& best,
                 Clock::time_point deadline, const std::atomic_bool* cancelled)
 {
     if (isCancelled(cancelled) || Clock::now() >= deadline)
         return false;
-    std::vector<std::size_t> byPrice(input.candidates.size());
-    std::iota(byPrice.begin(), byPrice.end(), std::size_t{0});
+    std::vector<Choice> order;
+    order.reserve(input.candidates.size());
+    for (std::size_t i = 0; i < input.candidates.size(); ++i)
+    {
+        if (isCancelled(cancelled) || Clock::now() >= deadline)
+            return false;
+        const auto& candidate = input.candidates[i];
+        order.push_back({i, gain(required, candidate.coverage), candidate.placement.model.priceKopecks});
+    }
+    std::sort(order.rbegin(), order.rend());
+
+    std::vector<std::size_t> byGain;
+    byGain.reserve(order.size());
+    for (const auto& item : order)
+        byGain.push_back(item.index);
+
+    const auto maximumGain = order.front().added;
     const auto price = [&](std::size_t i) { return input.candidates[i].placement.model.priceKopecks; };
-    std::stable_sort(byPrice.begin(), byPrice.end(), [&](auto a, auto b) { return price(a) < price(b); });
 
     std::vector<std::vector<std::size_t>> choices(input.samples.size());
-    if (!indexCoverage(input, byPrice, choices, deadline, cancelled))
+    if (!indexCoverage(input, byGain, choices, deadline, cancelled))
         return false;
 
     std::vector<std::size_t> byCount(choices.size());
@@ -206,7 +318,7 @@ bool exactCover(const CandidateResult& input, const Mask& required, Best& best,
         return choices[a].size() < choices[b].size();
     });
 
-    std::vector<Frame> stack{{required, 0, byCount.front(), 0}};
+    std::vector<Frame> stack{{required, {}, nextSample(required, byCount), 0}};
     std::vector<std::size_t> selected;
     while (!stack.empty())
     {
@@ -216,7 +328,8 @@ bool exactCover(const CandidateResult& input, const Mask& required, Best& best,
         auto& frame = stack.back();
         const auto& candidates = choices[frame.sample];
         if (frame.next == candidates.size() ||
-            (best.found && frame.cost >= best.cost))
+            (best.found && (selected.size() >= best.indices.size() ||
+                            (selected.size() + 1 == best.indices.size() && !(frame.cost < best.cost)))))
         {
             stack.pop_back();
             if (!selected.empty())
@@ -225,29 +338,32 @@ bool exactCover(const CandidateResult& input, const Mask& required, Best& best,
         }
 
         const auto i = candidates[frame.next++];
-        const auto addedPrice = price(i);
-        if (addedPrice > maxCost - frame.cost ||
-            (best.found && addedPrice >= best.cost - frame.cost))
-        {
-            // Последующие кандидаты стоят не меньше текущего.
-            frame.next = candidates.size();
+        const auto cost = frame.cost.plus(price(i));
+        if (best.found && selected.size() + 1 == best.indices.size() && !(cost < best.cost))
             continue;
-        }
 
         auto missing = frame.missing;
         removeCovered(missing, input.candidates[i].coverage);
-        const auto cost = frame.cost + addedPrice;
         const auto sample = nextSample(missing, byCount);
-        selected.push_back(i);
         if (sample == byCount.size())
         {
+            selected.push_back(i);
             improve(best, cost, selected);
             selected.pop_back();
+            continue;
         }
-        else
+
+        if (best.found)
         {
-            stack.push_back({std::move(missing), cost, sample, 0});
+            const auto remaining = gain(missing, missing);
+            const auto minimumExtra = 1 + (remaining - 1) / maximumGain;
+            const auto slots = best.indices.size() - selected.size() - 1;
+            if (minimumExtra > slots || (minimumExtra == slots && !(cost < best.cost)))
+                continue;
         }
+
+        selected.push_back(i);
+        stack.push_back({std::move(missing), cost, sample, 0});
     }
     return true;
 }
@@ -257,7 +373,7 @@ OptimizationResult makeResult(const CandidateResult& input, const Best& best, Op
 {
     OptimizationResult result;
     result.status = status;
-    result.totalPriceKopecks = best.cost;
+    result.totalPriceKopecks = best.cost.low;
     result.placements.reserve(best.indices.size());
     for (auto index : best.indices)
         result.placements.push_back(input.candidates[index].placement);
@@ -265,14 +381,15 @@ OptimizationResult makeResult(const CandidateResult& input, const Best& best, Op
 }
 }
 
-// Проверяет покрываемость и ищет минимальную представимую стоимость.
+// Ищет самый компактный комплект и сравнивает равные по размеру комплекты по цене.
 OptimizationResult CameraOptimizer::solve(const CandidateResult& input,
                                           const OptimizationOptions& options,
                                           const std::atomic_bool* cancelled)
-
 {
     if (isCancelled(cancelled) || input.status == CandidateStatus::Cancelled)
         return makeResult(input, {}, OptimizationStatus::Cancelled);
+    if (input.status == CandidateStatus::SampleLimitReached)
+        return makeResult(input, {}, OptimizationStatus::SampleLimitReached);
     if (input.status == CandidateStatus::LimitReached)
         return makeResult(input, {}, OptimizationStatus::TimedOut);
     if (input.status != CandidateStatus::Completed || options.timeLimit.count() < 0)
@@ -282,7 +399,7 @@ OptimizationResult CameraOptimizer::solve(const CandidateResult& input,
     const auto maxDelay = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::time_point::max() - start);
     const auto limit = std::min(options.timeLimit, maxDelay);
     const auto deadline = start + limit;
-    const auto required = fullMask(input.samples.size());
+    auto required = fullMask(input.samples.size());
     auto missing = required;
     for (const auto& candidate : input.candidates)
     {
@@ -296,31 +413,42 @@ OptimizationResult CameraOptimizer::solve(const CandidateResult& input,
         removeCovered(missing, candidate.coverage);
     }
 
-    if (!emptyMask(missing))
+    std::vector<CoverageSample> uncovered;
+    for (std::size_t i = 0; i < input.samples.size(); ++i)
+        if (missing[i / 64] & (std::uint64_t{1} << (i % 64)))
+            uncovered.push_back(input.samples[i]);
+
+    removeCovered(required, missing);
+    if (emptyMask(required))
     {
-        auto result = makeResult(input, {}, OptimizationStatus::Infeasible);
-        for (std::size_t i = 0; i < input.samples.size(); ++i)
-            if (missing[i / 64] & (std::uint64_t{1} << (i % 64)))
-                result.uncoveredSamples.push_back(input.samples[i]);
+        auto result = makeResult(input, {}, uncovered.empty() ? OptimizationStatus::Optimal
+                                                              : OptimizationStatus::Infeasible);
+        result.uncoveredSamples = std::move(uncovered);
         return result;
     }
-    if (input.samples.empty())
-        return makeResult(input, {}, OptimizationStatus::Optimal);
 
     Best best;
     const auto afterValidation = Clock::now();
-    const auto greedyDeadline = afterValidation + (deadline - afterValidation) / 3;
-    firstCover(input, required, best, greedyDeadline, cancelled);
-    if (!best.found || best.cost != 0)
-        greedyCover(input, required, best, greedyDeadline, cancelled);
+    const auto remainingTime = deadline - afterValidation;
+    firstCover(input, required, best, afterValidation + remainingTime / 8, cancelled);
+    if (isCancelled(cancelled))
+        return makeResult(input, {}, OptimizationStatus::Cancelled);
+    removeRedundant(input, best);
+    greedyCover(input, required, best, afterValidation + (remainingTime / 3) * 2, cancelled);
     if (isCancelled(cancelled))
         return makeResult(input, {}, OptimizationStatus::Cancelled);
 
-    const bool proved = (best.found && best.cost == 0) ||
+    const bool proved = (best.found && best.indices.size() == 1 && best.cost < Sum{1, 0}) ||
                         exactCover(input, required, best, deadline, cancelled);
     if (isCancelled(cancelled))
         return makeResult(input, {}, OptimizationStatus::Cancelled);
     if (best.found)
-        return makeResult(input, best, proved ? OptimizationStatus::Optimal : OptimizationStatus::Feasible);
+    {
+        if (best.cost.high != 0)
+            return makeResult(input, {}, proved ? OptimizationStatus::CostOverflow : OptimizationStatus::TimedOut);
+        auto result = makeResult(input, best, proved ? OptimizationStatus::Optimal : OptimizationStatus::Feasible);
+        result.uncoveredSamples = std::move(uncovered);
+        return result;
+    }
     return makeResult(input, {}, proved ? OptimizationStatus::CostOverflow : OptimizationStatus::TimedOut);
 }

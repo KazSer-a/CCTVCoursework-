@@ -16,6 +16,9 @@ public:
     // Возвращает географический центр импортированного плана.
     const std::optional<MapReference>& mapReference() const { return mapReference_; }
 
+    // Проверяет геометрию многополигона и округляет координаты до миллиметра.
+    static bool validatePolygonParts(std::vector<BuildingFootprint>& footprints, std::size_t maxVertices);
+
     // Проверяет и добавляет здание.
     std::optional<PlanObjectId> addBuilding(Building building);
 
@@ -24,6 +27,9 @@ public:
 
     // Проверяет и добавляет камеру.
     std::optional<PlanObjectId> addCamera(CameraPlacement camera);
+
+    // Заменяет комплект автоподбора одной отменяемой операцией.
+    bool replaceAutomaticCameras(std::vector<CameraPlacement> cameras);
 
     // Проверяет допустимость отрезка ограждения.
     bool canPlaceFence(const PlanSegment& segment) const;
@@ -109,7 +115,7 @@ public:
 
 private:
     using DeletedObject = std::variant<Building, ObservationTarget, CameraPlacement,
-                                       Fence, MountPole, FacadeBan, Road>;
+                                       Fence, MountPole, FacadeBan, Road, std::vector<CameraPlacement>>;
 
     // Содержит удалённый объект и связанные запреты.
     struct Deletion
@@ -118,6 +124,7 @@ private:
         DeletedObject object;
         std::vector<FacadeBan> bans;
         bool replacesExisting = false;
+        std::vector<CameraPlacement> attachedCameras{};
     };
 
     // Сохраняет состояние объекта перед изменением.
@@ -126,6 +133,15 @@ private:
     {
         deletions_.push_back({nextId_ - 1, object, {}, true});
     }
+
+    // Проверяет высоту крепления с учётом предлагаемого изменения здания.
+    bool fitsFacadeHeight(const CameraPose& pose, const Building* proposed = nullptr) const;
+
+    // Проверяет камеры, попадающие на фасады предлагаемого здания.
+    bool fitsMountedCameras(const Building& proposed) const;
+
+    // Переносит связанные камеры на высоту крепления опоры.
+    void updatePoleCameraHeights(const MountPole& pole);
 
     std::vector<Road> roads_;
     std::vector<MountPole> poles_;

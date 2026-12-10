@@ -86,6 +86,9 @@ private:
     // Отображает текущее состояние проекта.
     void redrawPlan();
 
+    // Привязывает высоту среза к общей высоте целей, если срез не меняли вручную.
+    void updateSliceHeight();
+
     // Добавляет цель на заданной высоте.
     void addObservationPoint(PlanPoint position);
 
@@ -99,7 +102,7 @@ private:
     void placeCamera(PlanPoint position);
 
     // Формирует камеру по параметрам панели.
-    CameraPlacement makeCamera(PlanPoint position, double angle) const;
+    CameraPlacement makeCamera(double angle) const;
 
     // Возвращает выбранную для расчёта камеру.
     const CameraPlacement* selectedCamera() const;
@@ -145,7 +148,6 @@ private:
     QDoubleSpinBox* roadWidth_ = nullptr;
     std::optional<PlanPoint> roadStart_;
     std::optional<FacadeBan> banStart_;
-    std::optional<double> cameraMountHeight_;
     std::optional<PlanPoint> lineStart_;
 
     Ui::MainWindow* ui;
@@ -170,6 +172,7 @@ private:
     QDoubleSpinBox* tilt_ = nullptr;
     QDoubleSpinBox* vfov_ = nullptr;
     QDoubleSpinBox* sliceZ_ = nullptr;
+    bool sliceHeightEdited_ = false;
     QDoubleSpinBox* editWidth_ = nullptr;
     QDoubleSpinBox* editLength_ = nullptr;
     QDoubleSpinBox* editHeight_ = nullptr;
@@ -179,5 +182,5 @@ private:
 
     std::optional<PlanPoint> firstBuildingCorner_;
     std::optional<PlanPoint> fenceStart_;
-    std::optional<PlanPoint> cameraOrigin_;
+    std::optional<CameraPose> cameraOrigin_;
 };

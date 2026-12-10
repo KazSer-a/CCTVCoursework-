@@ -99,12 +99,12 @@ void lineAndLimits()
     check(id.has_value(), "add line");
     CandidateOptions options;
     const auto full = CandidateGenerator::generate(project, {cameraModel()}, options);
-    check(full.status == CandidateStatus::Completed && full.samples.size() == 3 &&
+    check(full.status == CandidateStatus::Completed && full.samples.size() == 11 &&
               full.samples.back().targetId == *id && !full.candidates.empty(), "line samples");
 
     options.maxSamples = 2;
     const auto limited = CandidateGenerator::generate(project, {cameraModel()}, options);
-    check(limited.status == CandidateStatus::LimitReached && limited.samples.empty(), "sample limit");
+    check(limited.status == CandidateStatus::SampleLimitReached && limited.samples.empty(), "sample limit");
     options = {};
     options.maxWork = 1;
     check(CandidateGenerator::generate(project, {cameraModel()}, options).status ==
@@ -112,6 +112,49 @@ void lineAndLimits()
     std::atomic_bool cancelled{true};
     check(CandidateGenerator::generate(project, {cameraModel()}, {}, &cancelled).status ==
               CandidateStatus::Cancelled, "cancellation");
+}
+
+// Проверяет, что удалённые фасады не занимают бюджет монтажных позиций.
+void distantMounts()
+{
+    Project project;
+    Building building;
+    building.heightMeters = 5.0;
+    building.footprints = {{{{1000, 1000}, {1050, 1000}, {1050, 1050}, {1000, 1050}}, {}}};
+    check(project.addBuilding(building).has_value(), "add distant building");
+    check(project.addPole({0, {0, 0}, 3.0}).has_value(), "add nearby pole");
+    addPoint(project, {0, 20}, 1.0);
+    CandidateOptions options;
+    options.maxMountPositions = 1;
+    const auto result = CandidateGenerator::generate(project, {cameraModel()}, options);
+    check(result.status == CandidateStatus::Completed && !result.candidates.empty(),
+          "distant facades do not consume mount limit");
+}
+
+// Проверяет учёт ручной камеры и выбор дешёвой установки при равном покрытии.
+void equivalentCandidates()
+{
+    Project project;
+    check(project.addPole({0, {0, 0}, 3.0}).has_value(), "add first pole");
+    check(project.addPole({0, {1, 0}, 3.0}).has_value(), "add second pole");
+    const auto manualTarget = addPoint(project, {40, 0}, 1.0);
+    const auto remainingTarget = addPoint(project, {0, 20}, 1.0);
+    auto expensive = cameraModel();
+    expensive.priceKopecks = 10000;
+    auto cheap = expensive;
+    cheap.id = 2;
+    cheap.priceKopecks = 5000;
+    check(project.addCamera({expensive, {{0, 0}, 3, 90, 0}}).has_value(), "add manual camera");
+    check(project.replaceAutomaticCameras({{expensive, {{0, 0}, 3, 0, 0}}}), "add old automatic camera");
+
+    CandidateOptions options;
+    options.maxCandidates = 1;
+    const auto result = CandidateGenerator::generate(project, {expensive, cheap}, options);
+    check(result.status == CandidateStatus::Completed && result.samples.size() == 1 &&
+              result.samples.front().targetId == remainingTarget &&
+              result.samples.front().targetId != manualTarget, "only manual coverage excludes a target");
+    check(result.candidates.size() == 1 && result.candidates.front().placement.model.id == cheap.id,
+          "equal masks share one slot across locations and models");
 }
 
 // Проверяет пересечение границ сетки и открытый двор.
@@ -147,6 +190,8 @@ int main()
         coverage();
         facadeBan();
         lineAndLimits();
+        distantMounts();
+        equivalentCandidates();
         grid();
         return 0;
     }

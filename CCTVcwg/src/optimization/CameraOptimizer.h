@@ -10,11 +10,11 @@ struct OptimizationOptions
     std::chrono::milliseconds timeLimit{2000};
 };
 
-// Выбирает комплект камер с полным покрытием контрольных точек.
+// Покрывает достижимые точки, минимизируя число камер, затем стоимость.
 class CameraOptimizer
 {
 public:
-    // Возвращает комплект, его цену и состояние доказательства оптимальности.
+    // Возвращает комплект, его цену, непокрытые точки и состояние доказательства оптимальности.
     static OptimizationResult solve(const CandidateResult& input,
                                     const OptimizationOptions& options = {},
                                     const std::atomic_bool* cancelled = nullptr);

@@ -2,6 +2,7 @@
 
 #include "../model/CameraTypes.h"
 
+#include <array>
 #include <cstdint>
 #include <optional>
 #include <unordered_map>
@@ -41,6 +42,9 @@ struct TargetDirection
     double azimuthDegrees;
     double tiltDegrees;
     double distanceMeters;
+    bool vertical = false;
+    double horizontal;
+    double down;
 };
 
 // Вычисляет азимут, наклон и пространственное расстояние до цели.
@@ -48,6 +52,44 @@ std::optional<TargetDirection> directionTo(const CameraPose& pose, const Observa
 
 // Проверяет дальность и вертикальный угол для вычисленного направления.
 bool inVerticalField(const CameraModel& model, double tiltDegrees, const TargetDirection& direction);
+
+// Коэффициенты плоскости поля зрения в системе с горизонтальной осью камеры.
+struct FieldPlane
+{
+    double ahead;
+    double right;
+    double down;
+};
+
+// Подготовленные границы поля зрения для модели и наклона.
+struct CameraField
+{
+    std::array<FieldPlane, 5> planes;
+    double rangeMeters;
+    double horizontalHalfDegrees;
+    double verticalHalfDegrees;
+    double tiltDegrees;
+    bool rectilinear;
+};
+
+// Диапазон допустимых абсолютных отклонений азимута.
+struct AzimuthBand
+{
+    double minDegrees = 1.0;
+    double maxDegrees = 0.0;
+};
+
+// Готовит плоскости поля зрения камеры для заданного наклона.
+CameraField prepareField(const CameraModel& model, double tiltDegrees);
+
+// Проверяет направление по тем же ограничениям, что применяются при отрисовке.
+bool inCameraField(const CameraField& field, double azimuthDegrees, const TargetDirection& direction);
+
+// Возвращает допустимые отклонения для перебора дискретных направлений камеры.
+std::array<AzimuthBand, 2> allowedAzimuths(const CameraField& field, const TargetDirection& direction);
+
+// Возвращает ширину угловой области, по которой строится горизонтальный срез.
+double sliceAzimuthWidth(const CameraPlacement& camera);
 
 // Индексирует препятствия неизменяемого плана. План должен существовать весь срок работы индекса.
 class ObstacleIndex

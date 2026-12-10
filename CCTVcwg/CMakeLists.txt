@@ -98,6 +98,32 @@ if(BUILD_TESTING)
     )
 
     add_test(NAME CandidateGeneratorTests COMMAND CandidateGeneratorTests)
+
+    add_executable(OptimizerTests
+        tests/OptimizerTests.cpp
+        src/optimization/CameraOptimizer.cpp
+    )
+
+    set_target_properties(OptimizerTests PROPERTIES
+        AUTOMOC OFF
+        AUTOUIC OFF
+    )
+
+    add_test(NAME OptimizerTests COMMAND OptimizerTests)
+
+    add_executable(RegressionTests
+        tests/RegressionTests.cpp
+        src/geometry/VisibilityCalculator.cpp
+        src/import/GeoJsonReader.cpp
+        src/model/Project.cpp
+        src/optimization/CameraOptimizer.cpp
+        src/optimization/CandidateGenerator.cpp
+        src/ui/PlanView.cpp
+        src/ui/PlanView.h
+    )
+    target_link_libraries(RegressionTests PRIVATE Qt::Core Qt::Widgets)
+    add_test(NAME RegressionTests COMMAND RegressionTests)
+    set_tests_properties(RegressionTests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 endif()
 
 install(TARGETS CCTVNSTU

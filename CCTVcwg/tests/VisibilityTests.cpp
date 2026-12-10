@@ -1,6 +1,8 @@
 #include "Project.h"
 #include "VisibilityCalculator.h"
 
+#include <algorithm>
+#include <cmath>
 #include <iostream>
 #include <limits>
 #include <stdexcept>
@@ -132,6 +134,57 @@ void testObstacles()
 
     check(!plan.addBuilding(box), "building would enclose camera");
 }
+// Проверяет поля зрения на вертикальной оси, у краёв и на горизонтальном срезе.
+void testTiltedProjection()
+{
+    auto camera = testCamera();
+    camera.pose.heightMeters = 3.0;
+    camera.pose.tiltDegrees = 90.0;
+    camera.model.verticalFovDegrees = 60.0;
+
+    const auto visible = [&](PlanPoint position) {
+        return VisibilityCalculator::visible(camera, {position, 1.5}, {}, {});
+    };
+    for (const auto point : {PlanPoint{0.2, 0.0}, PlanPoint{-0.2, 0.0}, PlanPoint{0.0, 0.2},
+                             PlanPoint{0.0, -0.2}, PlanPoint{0.0, 0.0}})
+        check(visible(point), "nadir camera sees all sides of its optical axis");
+
+    check(visible({1.2, 0.0}) && !visible({0.0, 1.2}), "sensor axes bound nadir rectangle");
+    const auto north = VisibilityCalculator::visibleRay(camera, 0.0, 1.5, {}, {});
+    const auto east = VisibilityCalculator::visibleRay(camera, 90.0, 1.5, {}, {});
+    check(north.size() == 1 && east.size() == 1 && std::abs(north[0].farMeters - std::sqrt(0.75)) < 1e-9 &&
+          std::abs(east[0].farMeters - 1.5) < 1e-9, "drawn slice matches optical field");
+
+    camera.pose.azimuthDegrees = 90.0;
+    check(visible({0.0, 1.2}) && !visible({1.2, 0.0}), "yaw rotates nadir rectangle");
+    check(VisibilityCalculator::sliceAzimuthWidth(camera) == 360.0, "nadir slice must scan every bearing");
+
+    camera.pose.tiltDegrees = 35.0;
+    camera.model.horizontalFovDegrees = 75.0;
+    const auto field = VisibilityCalculator::prepareField(camera.model, camera.pose.tiltDegrees);
+    for (const auto point : {ObservationPoint{{2.0, 1.0}, 0.0}, ObservationPoint{{2.0, 0.0}, 3.0},
+                             ObservationPoint{{0.1, 0.2}, 0.0}, ObservationPoint{{2.5, 1.0}, 5.0}})
+    {
+        const auto direction = VisibilityCalculator::directionTo(camera.pose, point);
+        check(direction.has_value(), "valid target direction");
+        const auto bands = VisibilityCalculator::allowedAzimuths(field, *direction);
+        for (int azimuth = 0; azimuth < 360; azimuth += 5)
+        {
+            const double offset = std::abs(std::remainder(direction->azimuthDegrees - azimuth, 360.0));
+            const bool insideBand = std::any_of(bands.begin(), bands.end(), [&](const auto band) {
+                return band.minDegrees <= offset && offset <= band.maxDegrees;
+            });
+            check(insideBand == VisibilityCalculator::inCameraField(field, azimuth, *direction),
+                  "heading bands agree with point visibility");
+        }
+    }
+
+    camera.model.horizontalFovDegrees = 360.0;
+    camera.model.verticalFovDegrees = 180.0;
+    camera.pose.tiltDegrees = 0.0;
+    check(visible({0.0, -2.0}), "wide legacy model retains panoramic coverage");
+}
+
 }
 
 // Запускает проверки геометрии и модели.
@@ -141,6 +194,7 @@ int main()
     {
         testSectorAndUndo();
         testObstacles();
+        testTiltedProjection();
         return 0;
     }
     catch (const std::exception& error)

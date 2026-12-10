@@ -14,6 +14,7 @@ struct ImportedMap
     Project project;
     std::vector<std::vector<PlanPoint>> roads;
     std::vector<BuildingFootprint> water;
+    std::vector<std::vector<PlanPoint>> waterways;
     PlanSegment bounds;
     std::size_t skippedObjects = 0;
     std::size_t unknownBuildingHeights = 0;

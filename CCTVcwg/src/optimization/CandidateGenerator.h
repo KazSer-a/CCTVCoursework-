@@ -15,8 +15,8 @@ struct CandidateOptions
     double facadeStepMeters = 5.0;
     double azimuthStepDegrees = 10.0;
     std::vector<double> facadeHeightsMeters{3.0};
-    std::vector<double> tiltsDegrees{-15.0, 0.0, 15.0, 30.0, 45.0, 60.0, 75.0};
-    std::size_t maxSamples = 4096;
+    std::vector<double> tiltsDegrees{-15.0, 0.0, 15.0, 30.0, 45.0, 60.0, 75.0, 90.0};
+    std::size_t maxSamples = 16384;
     std::size_t maxMountPositions = 100000;
     std::size_t maxCandidates = 250000;
     std::size_t maxWork = 50000000;
@@ -35,6 +35,7 @@ enum class CandidateStatus
     Completed,
     InvalidInput,
     LimitReached,
+    SampleLimitReached,
     Cancelled
 };
 
@@ -50,7 +51,7 @@ struct CandidateResult
 class CandidateGenerator
 {
 public:
-    // Возвращает полный набор вариантов или статус прерывания без частичного результата.
+    // Возвращает варианты для точек, ещё не покрытых вручную, либо статус прерывания.
     static CandidateResult generate(const Project& project, const std::vector<CameraModel>& models,
                                     const CandidateOptions& options = {},
                                     const std::atomic_bool* cancelled = nullptr);

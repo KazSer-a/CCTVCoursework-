@@ -27,6 +27,79 @@ void check(bool condition, const char* name)
         throw std::runtime_error(name);
 }
 
+// Проверяет замену и отмену автоподбора при сохранении ручных камер.
+void automaticKits()
+{
+    Project plan;
+    CameraPlacement camera{{1, "Test", 100, 30, 60, 45}, {{0, 0}, 3, 0, 0}};
+    const auto manual = plan.addCamera(camera);
+    check(manual.has_value(), "add manual camera");
+    check(plan.replaceAutomaticCameras({camera, camera}), "first automatic kit");
+    check(plan.cameras().size() == 3 && plan.cameras().back().automatic, "mark automatic cameras");
+    const auto previous = plan.cameras().back().id;
+
+    auto invalid = camera;
+    invalid.model.rangeMeters = 0.0;
+    check(!plan.replaceAutomaticCameras({camera, invalid}) && plan.cameras().back().id == previous &&
+              plan.cameras().size() == 3, "replacement with invalid camera is atomic");
+    check(plan.replaceAutomaticCameras({camera}) && plan.cameras().size() == 2 &&
+              plan.cameras().front().id == *manual, "new kit replaces old cameras");
+    check(plan.undoLastAction() && plan.cameras().size() == 3 &&
+              plan.cameras().back().id == previous, "undo restores the whole old kit");
+    check(plan.replaceAutomaticCameras({}) && plan.cameras().size() == 1 &&
+              plan.cameras().front().id == *manual, "empty kit keeps manual camera");
+    check(plan.undoLastAction() && plan.undoLastAction() && plan.cameras().size() == 1 &&
+              plan.cameras().front().id == *manual, "successive undo restores manual-only plan");
+}
+
+// Проверяет установку на общей границе фасадов разной высоты.
+void sharedFacadeMounts()
+{
+    for (const bool tallFirst : {true, false})
+    {
+        Project plan;
+        auto tall = building({{0, 0}, {4, 0}, {4, 4}, {0, 4}});
+        tall.heightMeters = 6;
+        auto low = building({{0, -4}, {4, -4}, {4, 0}, {0, 0}});
+        low.heightMeters = 2;
+        if (!tallFirst)
+            std::swap(tall, low);
+        check(plan.addBuilding(tall).has_value() && plan.addBuilding(low).has_value(),
+              "adjacent building fixtures");
+
+        CameraPlacement camera{{1, "Test", 100, 30, 60, 45}, {{2, 0}, 3, 180, 0}};
+        check(plan.snapCameraMount(camera.pose.position, 3, 0).has_value(),
+              "shared wall supports manual mount");
+        check(plan.replaceAutomaticCameras({camera}), "shared wall supports automatic mount");
+        check(plan.cameras().size() == 1 && plan.cameras().front().automatic,
+              "automatic camera remains on shared wall");
+        const auto lowId = plan.buildings()[tallFirst ? 1 : 0].id;
+        const auto tallId = plan.buildings()[tallFirst ? 0 : 1].id;
+        check(plan.setHeight(lowId, 1), "lowering other wall keeps valid support");
+        check(!plan.setHeight(tallId, 2), "cannot remove last facade support");
+        camera.pose.heightMeters = 7;
+        check(!plan.addCamera(camera), "height above all matching facades is rejected");
+    }
+}
+
+// Проверяет положение камер относительно нового контура при изменении здания.
+void resizedFacadeMounts()
+{
+    Project plan;
+    auto shape = building({{0, 0}, {4, 0}, {4, 4}, {0, 4}});
+    shape.heightMeters = 4;
+    const auto id = plan.addBuilding(shape);
+    check(id.has_value(), "resized building fixture");
+    CameraPlacement camera{{1, "Test", 100, 30, 60, 45}, {{6, 2}, 8, 180, 0}};
+    check(plan.addCamera(camera).has_value(), "camera outside original footprint");
+    check(!plan.resizeBuilding(*id, 6, 4, 4), "new facade cannot be below existing camera");
+    const auto bounds = Project::rectangleBounds(plan.buildings().front());
+    check(bounds && bounds->end.xMeters == 4 && plan.cameras().size() == 1,
+          "rejected resize leaves plan unchanged");
+    check(plan.resizeBuilding(*id, 6, 4, 8), "new facade supports existing camera at equal height");
+    check(!plan.setHeight(*id, 4), "height edit keeps mounted camera valid");
+}
+
 // Проверяет добавление зданий и целей, отказ при ошибке и выдачу ID.
 void runTests()
 {
@@ -75,6 +148,9 @@ int main()
     try
     {
         runTests();
+        automaticKits();
+        sharedFacadeMounts();
+        resizedFacadeMounts();
         return 0;
     }
     catch (const std::exception& error)

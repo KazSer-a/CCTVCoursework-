@@ -13,6 +13,21 @@ using RingPoints = std::vector<PlanPoint>;
 
 constexpr double radiansToDegrees = 57.29577951308232;
 constexpr double eps = 1e-8;
+constexpr double fieldEpsilon = 2e-12;
+constexpr double circleDegrees = 360.0;
+constexpr double pi = 180.0 / radiansToDegrees;
+
+// Пересекает интервал с полупрямой, заданной линейным неравенством.
+bool clipLinear(double coefficient, double constant, double& low, double& high)
+{
+    if (std::abs(coefficient) <= fieldEpsilon)
+        return constant >= -fieldEpsilon;
+    if (coefficient > 0.0)
+        low = std::max(low, -constant / coefficient);
+    else
+        high = std::min(high, -constant / coefficient);
+    return low <= high;
+}
 
 // Вычисляет разность координат.
 PlanPoint difference(PlanPoint a, PlanPoint b)
@@ -127,10 +142,11 @@ std::optional<Span> shadowSpan(double entry, double exit, double roof,
     return std::nullopt;
 }
 
-// Возвращает пересечения прямой с внешним контуром и контурами дворов.
-std::vector<double> buildingHits(const BuildingFootprint& part, PlanPoint origin, PlanPoint direction)
+// Возвращает интервалы внутри здания и вдоль его стен.
+std::vector<Span> buildingSpans(const BuildingFootprint& part, PlanPoint origin, PlanPoint direction)
 {
     std::vector<double> hits;
+    std::vector<Span> spans;
     eachRing(part, [&](const RingPoints& ring) {
         for (std::size_t i = 0; i < ring.size(); ++i)
 
@@ -139,6 +155,12 @@ std::vector<double> buildingHits(const BuildingFootprint& part, PlanPoint origin
             const PlanPoint b = difference(ring[(i + 1) % ring.size()], origin);
             const double y1 = cross(direction, a);
             const double y2 = cross(direction, b);
+            if (std::abs(y1) <= eps && std::abs(y2) <= eps)
+            {
+                const auto limits = std::minmax({dot(a, direction), dot(b, direction)});
+                if (limits.second - limits.first > eps)
+                    spans.push_back({limits.first, limits.second});
+            }
             if ((y1 > 0.0) == (y2 > 0.0))
                 continue;
 
@@ -147,7 +169,10 @@ std::vector<double> buildingHits(const BuildingFootprint& part, PlanPoint origin
         }
     });
     std::sort(hits.begin(), hits.end());
-    return hits;
+    for (std::size_t i = 1; i < hits.size(); i += 2)
+        if (hits[i] - hits[i - 1] > eps)
+            spans.push_back({hits[i - 1], hits[i]});
+    return spans;
 }
 
 // Возвращает точку пересечения с ограждением или коллинеарный интервал.
@@ -311,38 +336,58 @@ std::vector<Span> visibleRay(
         return {};
     }
 
-    const double low = std::max(-90.0, pose.tiltDegrees - model.verticalFovDegrees / 2.0);
-    const double high = std::min(90.0, pose.tiltDegrees + model.verticalFovDegrees / 2.0);
-
-    double start = 0.0;
-    double end = std::sqrt((model.rangeMeters - std::abs(dz)) *
-                           (model.rangeMeters + std::abs(dz)));
-
-    const double lower = dz < 0.0 ? -high : low;
-    const double upper = dz < 0.0 ? -low : high;
-
-    if (dz == 0.0 && (low > 0.0 || high < 0.0))
+    const auto field = prepareField(model, pose.tiltDegrees);
+    if (!std::isfinite(pose.azimuthDegrees) || !std::isfinite(model.horizontalFovDegrees) ||
+        model.horizontalFovDegrees <= 0.0 || model.horizontalFovDegrees > 360.0)
         return {};
 
-    if (dz != 0.0)
+    const double reducedAngle = std::remainder(angle, circleDegrees);
+    const double reducedAzimuth = std::remainder(pose.azimuthDegrees, circleDegrees);
+    const double offset = std::remainder(reducedAngle - reducedAzimuth, circleDegrees);
+    const double range = model.rangeMeters;
+    const double vertical = std::abs(dz);
+    double start = 0.0;
+    double end = range * std::sqrt(std::min(1.0, ((range - vertical) / range) * (1.0 + vertical / range)));
+
+    if (field.rectilinear)
     {
-        if (upper <= 0.0 || lower >= 90.0)
+        const double delta = offset / radiansToDegrees;
+        const double ahead = std::cos(delta);
+        const double right = std::sin(delta);
+        for (const auto& plane : field.planes)
+            if (!clipLinear(plane.ahead * ahead + plane.right * right, plane.down * dz, start, end))
+                return {};
+    }
+    else
+    {
+        // Для широкоугольных моделей сохраняет независимые угловые ограничения.
+        if (std::abs(offset) > field.horizontalHalfDegrees + 1e-10)
             return {};
 
-        if (upper < 90.0)
-            start = std::abs(dz) / std::tan(upper / radiansToDegrees);
+        const double low = std::max(-90.0, pose.tiltDegrees - field.verticalHalfDegrees);
+        const double high = std::min(90.0, pose.tiltDegrees + field.verticalHalfDegrees);
+        if (dz == 0.0 && (low > 0.0 || high < 0.0))
+            return {};
 
-        if (lower > 0.0)
-            end = std::min(end, std::abs(dz) / std::tan(lower / radiansToDegrees));
+        if (dz != 0.0)
+        {
+            const double lower = dz < 0.0 ? -high : low;
+            const double upper = dz < 0.0 ? -low : high;
+            if (upper <= 0.0 || lower >= 90.0)
+                return {};
+            if (upper < 90.0)
+                start = std::abs(dz) / std::tan(upper / radiansToDegrees);
+            if (lower > 0.0)
+                end = std::min(end, std::abs(dz) / std::tan(lower / radiansToDegrees));
+        }
     }
 
     if (start > end)
-
-    return {};
+        return {};
 
     const PlanPoint direction{
-        std::sin(angle / radiansToDegrees),
-        std::cos(angle / radiansToDegrees)
+        std::sin(reducedAngle / radiansToDegrees),
+        std::cos(reducedAngle / radiansToDegrees)
     };
 
     std::vector<Span> shadows;
@@ -358,10 +403,8 @@ std::vector<Span> visibleRay(
         const double roof = building.heightMeters.value_or(std::numeric_limits<double>::infinity());
         for (const auto& part : building.footprints)
         {
-            const auto hits = buildingHits(part, pose.position, direction);
-            for (std::size_t i = 1; i < hits.size(); i += 2)
-                if (hits[i] - hits[i - 1] > eps)
-                    add(hits[i - 1], hits[i], roof);
+            for (const auto span : buildingSpans(part, pose.position, direction))
+                add(span.nearMeters, span.farMeters, roof);
         }
     }
 
@@ -409,10 +452,13 @@ std::optional<TargetDirection> directionTo(const CameraPose& pose, const Observa
     const double horizontal = std::hypot(delta.xMeters, delta.yMeters);
     const double height = pose.heightMeters - target.heightMeters;
     const double distance = std::hypot(horizontal, height);
-    if (!azimuth || !std::isfinite(distance) || !(target.heightMeters >= 0.0))
+    if (!std::isfinite(distance) || !(target.heightMeters >= 0.0) ||
+        distance == 0.0 || (!azimuth && horizontal != 0.0))
         return std::nullopt;
 
-    return TargetDirection{*azimuth, std::atan2(height, horizontal) * radiansToDegrees, distance};
+    return TargetDirection{azimuth.value_or(0.0),
+                           std::atan2(height, horizontal) * radiansToDegrees,
+                           distance, !azimuth, horizontal / distance, height / distance};
 }
 
 // Проверяет пространственную дальность и вертикальное поле зрения.
@@ -422,6 +468,115 @@ bool inVerticalField(const CameraModel& model, double tilt, const TargetDirectio
            std::isfinite(model.verticalFovDegrees) && model.verticalFovDegrees > 0.0 &&
            model.verticalFovDegrees <= 180.0 &&
            std::abs(direction.tiltDegrees - tilt) <= model.verticalFovDegrees / 2.0 + 1e-10;
+}
+
+// Преобразует плоскости объектива в горизонтальную систему координат камеры.
+CameraField prepareField(const CameraModel& model, double tilt)
+{
+    const double h = model.horizontalFovDegrees / 2.0;
+    const double v = model.verticalFovDegrees / 2.0;
+    CameraField field{{}, model.rangeMeters, h, v, tilt, h < 90.0 && v < 90.0};
+    if (!field.rectilinear)
+        return field;
+
+    const double sinTilt = std::sin(tilt / radiansToDegrees);
+    const double cosTilt = std::cos(tilt / radiansToDegrees);
+    const double sinH = std::sin(h / radiansToDegrees);
+    const double cosH = std::cos(h / radiansToDegrees);
+    const double sinV = std::sin(v / radiansToDegrees);
+    const double cosV = std::cos(v / radiansToDegrees);
+
+    field.planes = {{
+        {cosTilt, 0.0, sinTilt},
+        {sinV * cosTilt + cosV * sinTilt, 0.0, sinV * sinTilt - cosV * cosTilt},
+        {sinV * cosTilt - cosV * sinTilt, 0.0, sinV * sinTilt + cosV * cosTilt},
+        {sinH * cosTilt, cosH, sinH * sinTilt},
+        {sinH * cosTilt, -cosH, sinH * sinTilt}
+    }};
+    return field;
+}
+
+// Проверяет дальность и попадание в поле зрения через скалярные произведения.
+bool inCameraField(const CameraField& field, double azimuth, const TargetDirection& direction)
+{
+    if (!(direction.distanceMeters <= field.rangeMeters) || !std::isfinite(azimuth) ||
+        !(field.horizontalHalfDegrees > 0.0 && field.horizontalHalfDegrees <= 180.0) ||
+        !(field.verticalHalfDegrees > 0.0 && field.verticalHalfDegrees <= 90.0))
+        return false;
+
+    const double delta = std::remainder(direction.azimuthDegrees -
+                                        std::remainder(azimuth, circleDegrees), circleDegrees);
+    if (!field.rectilinear)
+        return (direction.vertical || std::abs(delta) <= field.horizontalHalfDegrees + 1e-10) &&
+               std::abs(direction.tiltDegrees - field.tiltDegrees) <= field.verticalHalfDegrees + 1e-10;
+
+    const double ahead = direction.horizontal * std::cos(delta / radiansToDegrees);
+    const double right = direction.horizontal * std::sin(delta / radiansToDegrees);
+    return std::all_of(field.planes.begin(), field.planes.end(), [&](const FieldPlane& plane) {
+        return plane.ahead * ahead + plane.right * right + plane.down * direction.down >= -fieldEpsilon;
+    });
+}
+
+// Ограничивает отклонение азимута вертикальными и боковыми плоскостями поля зрения.
+std::array<AzimuthBand, 2> allowedAzimuths(const CameraField& field, const TargetDirection& direction)
+{
+    std::array<AzimuthBand, 2> result{};
+    if (direction.distanceMeters > field.rangeMeters)
+        return result;
+    if (direction.vertical || !field.rectilinear)
+    {
+        if (inCameraField(field, direction.azimuthDegrees, direction))
+            result[0] = {0.0, direction.vertical ? 180.0 : field.horizontalHalfDegrees};
+        return result;
+    }
+
+    double lowCos = -1.0;
+    double highCos = 1.0;
+    for (std::size_t i = 0; i < 3; ++i)
+    {
+        const auto& plane = field.planes[i];
+        if (!clipLinear(plane.ahead * direction.horizontal,
+                        plane.down * direction.down + fieldEpsilon, lowCos, highCos))
+            return result;
+    }
+
+    const double low = std::acos(std::clamp(highCos, -1.0, 1.0));
+    const double high = std::acos(std::clamp(lowCos, -1.0, 1.0));
+    const auto& horizontal = field.planes[3];
+    const double a = horizontal.ahead * direction.horizontal;
+    const double b = horizontal.right * direction.horizontal;
+    const double c = horizontal.down * direction.down + fieldEpsilon;
+    const double amplitude = std::hypot(a, b);
+
+    // Для положительного отклонения ограничивающая сторона задаёт A cos(δ) - B sin(δ) + C ≥ 0.
+    if (c >= amplitude)
+    {
+        result[0] = {low * radiansToDegrees, high * radiansToDegrees};
+    }
+    else if (c >= -amplitude)
+    {
+        const double phase = std::atan2(b, a);
+        const double limit = std::acos(std::clamp(-c / amplitude, -1.0, 1.0));
+        result[0] = {low * radiansToDegrees, std::min(high, limit - phase) * radiansToDegrees};
+        result[1] = {std::max(low, 2.0 * pi - limit - phase) * radiansToDegrees,
+                     high * radiansToDegrees};
+    }
+    return result;
+}
+
+// Оценивает угловые границы проекции всех углов поля зрения.
+double sliceAzimuthWidth(const CameraPlacement& camera)
+{
+    const double h = camera.model.horizontalFovDegrees / 2.0;
+    const double v = camera.model.verticalFovDegrees / 2.0;
+    if (h >= 90.0 || v >= 90.0)
+        return camera.model.horizontalFovDegrees;
+
+    const double tilt = camera.pose.tiltDegrees / radiansToDegrees;
+    const double minAhead = std::cos(tilt) - std::abs(std::sin(tilt)) * std::tan(v / radiansToDegrees);
+    if (minAhead <= fieldEpsilon)
+        return circleDegrees;
+    return 2.0 * std::atan2(std::tan(h / radiansToDegrees), minAhead) * radiansToDegrees;
 }
 
 // Индексирует внешний контур каждой части здания и отрезки ограждений.
@@ -538,10 +693,30 @@ bool ObstacleIndex::unobstructed(const CameraPose& pose, const ObservationPoint&
 {
     const auto delta = difference(target.position, pose.position);
     const double length = std::hypot(delta.xMeters, delta.yMeters);
-    if (!(length > 0.0) || !std::isfinite(length) ||
-        !std::isfinite(pose.heightMeters) || !std::isfinite(target.heightMeters))
+    if (!std::isfinite(length) || !std::isfinite(pose.heightMeters) ||
+        !std::isfinite(target.heightMeters))
         return false;
 
+    if (length == 0.0)
+    {
+        const double low = std::min(pose.heightMeters, target.heightMeters);
+        for (const auto index : along(target.position, pose.position))
+        {
+            const auto& obstacle = obstacles_[index];
+            if (low > obstacle.height)
+                continue;
+            if (obstacle.footprint && strictlyInside(pose.position, *obstacle.footprint))
+                return false;
+            if (obstacle.fence)
+            {
+                const auto offset = difference(pose.position, closest(pose.position,
+                    obstacle.fence->segment.start, obstacle.fence->segment.end));
+                if (dot(offset, offset) <= eps * eps)
+                    return false;
+            }
+        }
+        return true;
+    }
 
     const PlanPoint direction{delta.xMeters / length, delta.yMeters / length};
     for (auto index : along(target.position, pose.position))
@@ -563,9 +738,8 @@ bool ObstacleIndex::unobstructed(const CameraPose& pose, const ObservationPoint&
             continue;
         }
 
-        const auto hits = buildingHits(*obstacle.footprint, pose.position, direction);
-        for (std::size_t i = 1; i < hits.size(); i += 2)
-            if (hits[i] - hits[i - 1] > eps && blocks(hits[i - 1], hits[i]))
+        for (const auto span : buildingSpans(*obstacle.footprint, pose.position, direction))
+            if (blocks(span.nearMeters, span.farMeters))
                 return false;
     }
     return true;
@@ -576,8 +750,8 @@ bool visible(const CameraPlacement& camera, const ObservationPoint& target,
              const ObstacleIndex& obstacles)
 {
     const auto direction = directionTo(camera.pose, target);
-    return direction && inSector(camera, target.position) &&
-           inVerticalField(camera.model, camera.pose.tiltDegrees, *direction) &&
+    return direction &&
+           inCameraField(prepareField(camera.model, camera.pose.tiltDegrees), camera.pose.azimuthDegrees, *direction) &&
            obstacles.unobstructed(camera.pose, target);
 }
 
