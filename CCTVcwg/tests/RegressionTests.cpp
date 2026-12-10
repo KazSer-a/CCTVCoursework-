@@ -274,7 +274,7 @@ void downwardCameraCoverage()
         check(outline.contains({point.xMeters, -point.yMeters}), "draw covers all four nadir directions");
 }
 
-// Проверяет границу тени, дальнюю дугу сектора и стиль экспорта.
+// Проверяет границу тени и дальнюю дугу сектора.
 void renderedShadow()
 {
     PlanView view;
@@ -287,15 +287,10 @@ void renderedShadow()
           !shaded.contains({probe.position.xMeters, -probe.position.yMeters}),
           "the rendered sector excludes the known occluded point");
     Project empty;
-    empty.setMapReference({55, 83});
-    check(empty.addCamera(camera).has_value(), "add export camera");
     const auto open = renderedCoverage(view, camera, empty, 3);
     const double bearing = 0.5 * 0.017453292519943295;
     const auto limit = QPointF(99.999 * std::sin(bearing), -99.999 * std::cos(bearing));
     check(open.contains(limit), "outer arc stays accurate near camera range");
-    const auto html = view.satelliteMapHtml(empty, 3);
-    check(html.contains("stroke: false") && html.contains("fillRule: 'nonzero'"),
-          "export does not stroke internal wedge edges");
 }
 }
 

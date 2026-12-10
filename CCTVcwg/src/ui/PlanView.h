@@ -11,7 +11,6 @@
 #include <optional>
 #include <unordered_map>
 #include <vector>
-#include <QByteArray>
 
 struct ImportedMap;
 class QGraphicsLineItem;
@@ -82,9 +81,6 @@ public:
 
     // Очищает сцену.
     void clearPlan();
-
-    // Формирует веб-карту с камерами и зонами обзора на заданной высоте.
-    QByteArray satelliteMapHtml(const Project& project, double heightMeters) const;
 
 signals:
     // Передаёт координаты нажатия мыши.

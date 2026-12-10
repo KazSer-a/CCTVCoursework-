@@ -36,10 +36,6 @@
 #include <map>
 #include <utility>
 #include <variant>
-#include <QDesktopServices>
-#include <QSaveFile>
-#include <QTemporaryDir>
-#include <QUrl>
 
 // Размещает план и подключает команды редактора.
 MainWindow::MainWindow(QWidget* parent)
@@ -75,37 +71,6 @@ MainWindow::MainWindow(QWidget* parent)
     auto* fileMenu = menuBar()->addMenu(tr("Файл"));
     auto* importAction = fileMenu->addAction(tr("Импорт GeoJSON…"));
     connect(importAction, &QAction::triggered, this, &MainWindow::importGeoJson);
-
-    auto* satelliteAction = fileMenu->addAction(tr("Открыть спутниковую карту"));
-    connect(satelliteAction, &QAction::triggered, this, [this] {
-        if (!project_.mapReference())
-        {
-            statusBar()->showMessage(tr("Сначала импортируйте участок из GeoJSON."));
-            return;
-        }
-
-        static QTemporaryDir previewDirectory;
-        const auto html = planView_->satelliteMapHtml(project_, sliceZ_->value());
-
-        if (html.isEmpty() || !previewDirectory.isValid())
-        {
-            statusBar()->showMessage(tr("Не удалось сформировать спутниковую карту."));
-            return;
-        }
-
-        const auto path = previewDirectory.filePath(QStringLiteral("satellite.html"));
-        QSaveFile file(path);
-
-        if (!file.open(QIODevice::WriteOnly) ||
-            file.write(html) != html.size() || !file.commit())
-        {
-            statusBar()->showMessage(tr("Не удалось записать спутниковую карту."));
-            return;
-        }
-
-        if (!QDesktopServices::openUrl(QUrl::fromLocalFile(path)))
-            statusBar()->showMessage(tr("Не удалось открыть спутниковую карту в браузере."));
-    });
 
     mapAttribution_ = new QLabel(tr("© OpenStreetMap contributors"), this);
     statusBar()->addPermanentWidget(mapAttribution_);
